@@ -11,6 +11,10 @@ import { merge, oldEnough, pickRelease, plan } from './sync-upstream.mjs';
 const NOW = Date.parse('2026-06-10T00:00:00Z');
 const release = (tag, date, more = {}) => ({ tag_name: tag, published_at: date, ...more });
 
+// A git hook runs the tests with GIT_DIR set, which would turn every git below, in whatever
+// folder, on the repository being pushed.
+for (const key of Object.keys(process.env)) if (key.startsWith('GIT_')) delete process.env[key];
+
 const temp = mkdtempSync(join(tmpdir(), 'sync-'));
 after(() => rmSync(temp, { recursive: true, force: true }));
 

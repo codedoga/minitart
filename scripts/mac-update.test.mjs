@@ -21,6 +21,10 @@ import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
 import { agentPlist, update } from './mac-update.mjs';
 
+// A git hook runs the tests with GIT_DIR set, which would turn every git below, in whatever
+// folder, on the repository being pushed.
+for (const key of Object.keys(process.env)) if (key.startsWith('GIT_')) delete process.env[key];
+
 const temp = realpathSync(mkdtempSync(join(tmpdir(), 'update-')));
 const servers = [];
 after(() => {
