@@ -23,6 +23,7 @@ import { Home } from './home.ts';
 import { MemoryHistory } from './history.ts';
 import { Manager } from './manager.ts';
 import { GitHubClient } from './org.ts';
+import { LABELS, route } from './schedule.ts';
 import { defaultSettings } from './settings.ts';
 import { FakeGitHub, FakeTart } from './testing/fakes.ts';
 
@@ -32,12 +33,20 @@ interface Group {
 }
 
 /** A GitHub with one organization, one runner group and `repos` the App is installed on. */
-function org(group: object, repos: Repo[], selected: string[] = [], name = 'Default') {
+function org(
+  group: object,
+  repos: Repo[],
+  selected: string[] = [],
+  name = 'Default',
+  labels?: unknown,
+) {
   const calls: { method: string; path: string; search: string; body: unknown }[] = [];
   const warnings: string[] = [];
   const runs: { id: number; status: string }[] = [];
   const old: { id: number; status: string }[] = [];
   let now = 0;
+  /** The `runs-on` of each job of run 9. */
+  const asks = [['macos'], ['self-hosted', 'macOS'], ['sand', 'macos'], ['ubuntu-latest']];
   const answers: Record<string, (search: URLSearchParams) => unknown> = {
     'GET /orgs/octo/actions/runner-groups': () => ({
       runner_groups: [{ id: 7, name: 'Default', ...group }],
@@ -55,9 +64,14 @@ function org(group: object, repos: Repo[], selected: string[] = [], name = 'Defa
         : runs,
     }),
     'GET /repos/octo/app/actions/runs/9/jobs': () => ({
-      jobs: [['macos'], ['self-hosted', 'macOS'], ['sand', 'macos'], ['ubuntu-latest']].map(
-        (labels, id) => ({ id, run_id: 9, name: 'x', status: 'queued', created_at: 'x', labels }),
-      ),
+      jobs: asks.map((labels, id) => ({
+        id,
+        run_id: 9,
+        name: 'x',
+        status: 'queued',
+        created_at: 'x',
+        labels,
+      })),
     }),
     'GET /repos/octo/app/actions/runs/9': () => ({ id: 9 }),
     ...Object.fromEntries(
@@ -77,12 +91,13 @@ function org(group: object, repos: Repo[], selected: string[] = [], name = 'Defa
   };
   const client = new GitHubClient({ repos: async () => repos, token: async () => 'ghs_x' }, fetch, {
     group: name,
+    labels,
     warn: (text) => warnings.push(text),
     now: () => now,
   });
   const names = async () => (await client.repos()).map((repo) => repo.fullName);
   const advance = (ms: number) => (now += ms);
-  return { client, calls, warnings, names, runs, old, advance, now: () => now };
+  return { client, calls, warnings, names, asks, runs, old, advance, now: () => now };
 }
 
 const repos: Repo[] = [
@@ -94,7 +109,9 @@ const all: Group = { visibility: 'all', allows_public_repositories: false };
 
 test("a runner is the organization's, in the runner group, never a repository's", async () => {
   const { client, calls } = org(all, repos);
-  const runner = await client.registerRunner('octo/app', 'minitart-macos-0a1b2c', ['macos']);
+  const runner = await client.registerRunner('octo/app', 'minitart-macos-0a1b2c', [
+    ...LABELS.macos,
+  ]);
   assert.deepEqual(runner, { runnerId: 5, jitConfig: 'jit' });
   const posted = calls.find((call) => call.method === 'POST');
   assert.equal(posted?.path, '/orgs/octo/actions/runners/generate-jitconfig');
@@ -167,16 +184,28 @@ test('a run the newest hundred leave out is still found, within ten minutes', as
   assert.deepEqual(await client.activeRuns('octo/app'), [3], 'and stays found');
 });
 
-test("the label `macos` alone asks for this Mac, as the organization's workflows say it", async () => {
-  const { client } = org(all, repos);
+test('no Linux runner is registered: it would take `self-hosted` jobs', async () => {
+  const { client, calls } = org(all, repos);
+  await assert.rejects(client.registerRunner('octo/app', 'x', [...LABELS.linux]), /Linux/);
+  assert.ok(!calls.some((call) => call.method === 'POST'));
+});
+
+test('only `macos`, the one label the runner has, asks for this Mac', async () => {
+  const { client, asks } = org(all, repos);
+  asks.length = 0;
+  asks.push(
+    ['macOS'],
+    ['self-hosted'],
+    ['self-hosted', 'macos'],
+    ['minitart-macos'],
+    ['macos', 'Minitart-macOS'],
+    ['minitart-linux'],
+    ['sand', 'macos'],
+    [],
+  );
   assert.deepEqual(
-    (await client.jobs('octo/app', 9)).map((job) => job.labels),
-    [
-      ['macos', 'minitart-macos'],
-      ['self-hosted', 'macOS', 'minitart-macos'],
-      ['sand', 'macos'],
-      ['ubuntu-latest'],
-    ],
+    (await client.jobs('octo/app', 9)).map((job) => route(job.labels)),
+    ['macos', null, null, null, null, null, null, null],
   );
 });
 
@@ -349,19 +378,20 @@ test('with the option on, no repo is turned on by hand, and a runner may take an
   await manager.stop();
 });
 
+const bases = ['minitart-base-macos', 'minitart-base-linux'];
+
 /** The real manager and organization client, one selected repo with a run already going. */
-async function selectedRepo() {
+async function selectedRepo(labels?: unknown) {
   const selected = ['octo/app'];
   const some: Group = { visibility: 'selected', allows_public_repositories: false };
-  const github = org(some, repos, selected);
+  const github = org(some, repos, selected, 'Default', labels);
   github.runs.push({ id: 9, status: 'in_progress' });
   // Nothing waits for this Mac yet: the run's jobs are queued later.
-  let queued = false;
+  github.asks.length = 0;
   const client = github.client;
-  const jobs = client.jobs.bind(client);
-  client.jobs = async (repo, run) => (queued ? (await jobs(repo, run)).slice(0, 1) : []);
   const tart = new FakeTart();
   tart.addImage('minitart-base-macos');
+  tart.addImage('minitart-base-linux');
   const manager = new Manager({
     github: () => client,
     tart,
@@ -387,11 +417,15 @@ async function selectedRepo() {
     manager,
     round,
     settle,
-    queue: () => {
-      queued = true;
+    queue: (labels = ['macos']) => {
+      github.asks.push(labels);
       github.advance(5000);
     },
     posts: () => github.calls.filter((call) => call.method === 'POST').length,
+    registered: () =>
+      github.calls
+        .filter((call) => call.method === 'POST')
+        .map((call) => (call.body as { labels: string[] }).labels),
   };
 }
 
@@ -400,7 +434,7 @@ test('a repo taken out of the runner group gets no VM, though the list is not du
   selected.length = 0;
   queue();
   await round();
-  assert.deepEqual([...tart.vms.keys()], ['minitart-base-macos']);
+  assert.deepEqual([...tart.vms.keys()], bases);
   assert.equal(tart.networks.length, 0);
   assert.equal(posts(), 0);
   await round();
@@ -413,12 +447,12 @@ test('a repo taken out of the runner group while its VM boots gets no runner', a
   tart.agentDown = true;
   queue();
   await round();
-  assert.equal(tart.vms.size, 2, 'booting');
+  assert.equal(tart.vms.size, 3, 'booting');
   selected.length = 0;
   tart.agentDown = false;
   await settle();
   assert.equal(posts(), 0);
-  assert.deepEqual([...tart.vms.keys()], ['minitart-base-macos']);
+  assert.deepEqual([...tart.vms.keys()], bases);
   await manager.stop();
 });
 
@@ -429,6 +463,134 @@ test('a repo still in the runner group gets its VM and runner', async () => {
   assert.equal(tart.runners().length, 1);
   assert.equal(posts(), 1);
   await manager.stop();
+});
+
+test('a job the runner cannot take boots nothing', async () => {
+  for (const labels of [
+    ['self-hosted'],
+    ['self-hosted', 'macos'],
+    ['minitart-macos'],
+    ['self-hosted', 'macos', 'arm64', 'minitart-macos'],
+    ['self-hosted', 'linux'],
+    ['minitart-linux'],
+  ]) {
+    const what = labels.join();
+    const { queue, round, tart, posts, manager } = await selectedRepo();
+    queue(labels);
+    await round();
+    assert.deepEqual([...tart.vms.keys()], bases, what);
+    assert.equal(tart.networks.length, 0, what);
+    assert.equal(posts(), 0, what);
+    await manager.stop();
+  }
+});
+
+test('a `macos` job gets a VM whose runner carries `macos` and no other label', async () => {
+  const { queue, round, registered, manager } = await selectedRepo();
+  queue();
+  await round();
+  assert.deepEqual(registered(), [['macos']]);
+  await manager.stop();
+});
+
+test('the runner carries the configured labels, and takes only jobs that ask among them', async () => {
+  const labels = ['macOS', 'Sand'];
+  const { client, asks, calls } = org(all, repos, [], 'Default', labels);
+  asks.length = 0;
+  asks.push(
+    ['sand'],
+    ['MACOS', 'sand'],
+    ['macos'],
+    ['sand', 'other'],
+    ['self-hosted', 'sand'],
+    ['minitart-macos'],
+    [],
+  );
+  assert.deepEqual(
+    (await client.jobs('octo/app', 9)).map((job) => route(job.labels)),
+    ['macos', 'macos', 'macos', null, null, null, null],
+  );
+  await client.registerRunner('octo/app', 'x', [...LABELS.macos]);
+  const posted = calls.find((call) => call.method === 'POST');
+  assert.deepEqual((posted?.body as { labels: string[] }).labels, labels);
+});
+
+test('a job asking for a configured label gets a VM whose runner carries them all', async () => {
+  const { queue, round, registered, manager } = await selectedRepo(['macos', 'sand']);
+  queue(['sand']);
+  await round();
+  assert.deepEqual(registered(), [['macos', 'sand']]);
+  await manager.stop();
+});
+
+test('labels that cannot be used serve nothing and register nothing', async () => {
+  for (const labels of [
+    ['self-hosted'],
+    ['macos', 'Self-Hosted'],
+    ['LINUX'],
+    ['macos,linux'],
+    [' linux'],
+    [''],
+    [],
+    ['macos', 7],
+    ['macos', '\u0000'],
+    ['mac\u0000os'],
+    ['macos', 'sand\u001b'],
+    ['macos', '\u007f'],
+    ['macos', '\u009f'],
+    Array.from({ length: 101 }, (_, i) => `label-${i}`),
+    'macos',
+    null,
+    {},
+  ]) {
+    const what = JSON.stringify(labels);
+    const { client, calls } = org(all, repos, [], 'Default', labels);
+    await assert.rejects(client.repos(), /org\.json: labels/, what);
+    await assert.rejects(client.jobs('octo/app', 9), /org\.json: labels/, what);
+    await assert.rejects(
+      client.registerRunner('octo/app', 'x', [...LABELS.macos]),
+      /org\.json: labels/,
+      what,
+    );
+    assert.ok(!calls.some((call) => call.method === 'POST'), what);
+  }
+});
+
+test('100 labels, the most GitHub takes, are all registered', async () => {
+  const labels = ['macos', ...Array.from({ length: 99 }, (_, i) => `label-${i}`)];
+  const { client, calls } = org(all, repos, [], 'Default', labels);
+  assert.ok((await client.repos()).every((repo) => repo.served));
+  await client.registerRunner('octo/app', 'x', [...LABELS.macos]);
+  const posted = calls.find((call) => call.method === 'POST');
+  assert.deepEqual((posted?.body as { labels: string[] }).labels, labels);
+});
+
+test('the labels are read from org.json, `macos` when it names none', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'minitart-labels-'));
+  const before = process.env['MINITART_HOME'];
+  t.after(() => {
+    if (before === undefined) delete process.env['MINITART_HOME'];
+    else process.env['MINITART_HOME'] = before;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env['MINITART_HOME'] = dir;
+  const jobs = [['macos'], ['sand']].map((labels, id) => ({
+    id,
+    run_id: 9,
+    name: 'x',
+    status: 'queued',
+    created_at: 'x',
+    labels,
+  }));
+  const routed = async (extra: object) => {
+    new Home(dir).writeJson('org.json', { runnerGroup: 'Default', ...extra });
+    const client = new GitHubClient({ repos: async () => [], token: async () => 'x' }, async () =>
+      Response.json({ jobs }),
+    );
+    return (await client.jobs('octo/app', 9)).map((job) => route(job.labels));
+  };
+  assert.deepEqual(await routed({}), ['macos', null]);
+  assert.deepEqual(await routed({ labels: ['sand'] }), [null, 'macos']);
 });
 
 test('eligibility is asked of GitHub now, and only a clear yes is one', async () => {
@@ -480,7 +642,7 @@ test('access revoked and the group then half described: no VM, no runner', async
       queue();
       await round();
       if (booting) {
-        assert.equal(tart.vms.size, 2, what);
+        assert.equal(tart.vms.size, 3, what);
         revoke();
         tart.agentDown = false;
         await settle();
@@ -488,7 +650,7 @@ test('access revoked and the group then half described: no VM, no runner', async
         assert.equal(tart.networks.length, 0, what);
       }
       assert.equal(posts(), 0, what);
-      assert.deepEqual([...tart.vms.keys()], ['minitart-base-macos'], what);
+      assert.deepEqual([...tart.vms.keys()], bases, what);
       await manager.stop();
     }
   }

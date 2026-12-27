@@ -48,11 +48,30 @@ Do not install with Homebrew: the tap is upstream's, which does not have the opt
 - Runners register on the organization, in the runner group.
 - Every private repo the App is on and the group allows is served, with nothing to turn on.
   Public repos never are.
-- Workflows can say `runs-on: macos`.
+- A macOS runner carries one label, `macos`, or the ones you name (see [Labels](#labels)), and a
+  workflow says `runs-on: macos`. A job that asks for anything the runner does not carry, such
+  as `self-hosted`, gets no VM, and the dashboard does not list it as waiting.
+- minitart runs no Linux jobs: it starts no Linux VM and registers no Linux runner.
 - An idle repo is read once a minute, so its job can wait that long for a VM. A repo with an
   unfinished run is read every round.
 - Before it starts a VM, and again before it registers the runner, minitart asks GitHub
   whether the group still allows the repo. Anything but a yes starts nothing.
+
+## Labels
+
+To give the runners other labels, add `labels` to `~/.minitart/org.json` and restart minitart:
+
+```json
+{ "runnerGroup": "Default", "labels": ["macos", "xcode"] }
+```
+
+The runner carries exactly these, so keep `macos` in the list if workflows say it. A job gets a
+VM only when every label in its `runs-on` is in the list; capitals do not matter. Without
+`labels` the list is `["macos"]`.
+
+The list takes 1 to 100 names, GitHub's maximum. `self-hosted` and `linux` are refused, and so is
+anything that is not a list of names, and a name with a control character, with a comma or with a
+space at either end. minitart then serves and registers nothing, and the dashboard says why.
 
 ## The rate limit
 
@@ -84,8 +103,8 @@ limit is reached.
 - **A runner can take a job from any repo its group allows,** not only the one it was started
   for. Install the App on every repo the group allows: minitart does not see a job elsewhere,
   and stops its VM after five minutes.
-- **A Linux VM's runner is also labelled `self-hosted`, `linux` and `arm64`.** It can take the
-  organization's other jobs that ask for only those.
+- **The runners are not labelled `self-hosted`,** so a job that asks for it never reaches this
+  Mac. A job that names only the runner group, with no label, still can.
 - **The App's key can administer the organization** if the App has that permission. minitart
   does not need it.
 
