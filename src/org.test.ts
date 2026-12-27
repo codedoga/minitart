@@ -33,7 +33,13 @@ interface Group {
 }
 
 /** A GitHub with one organization, one runner group and `repos` the App is installed on. */
-function org(group: object, repos: Repo[], selected: string[] = [], name = 'Default') {
+function org(
+  group: object,
+  repos: Repo[],
+  selected: string[] = [],
+  name = 'Default',
+  labels?: unknown,
+) {
   const calls: { method: string; path: string; search: string; body: unknown }[] = [];
   const warnings: string[] = [];
   const runs: { id: number; status: string }[] = [];
@@ -85,6 +91,7 @@ function org(group: object, repos: Repo[], selected: string[] = [], name = 'Defa
   };
   const client = new GitHubClient({ repos: async () => repos, token: async () => 'ghs_x' }, fetch, {
     group: name,
+    labels,
     warn: (text) => warnings.push(text),
     now: () => now,
   });
@@ -374,10 +381,10 @@ test('with the option on, no repo is turned on by hand, and a runner may take an
 const bases = ['minitart-base-macos', 'minitart-base-linux'];
 
 /** The real manager and organization client, one selected repo with a run already going. */
-async function selectedRepo() {
+async function selectedRepo(labels?: unknown) {
   const selected = ['octo/app'];
   const some: Group = { visibility: 'selected', allows_public_repositories: false };
-  const github = org(some, repos, selected);
+  const github = org(some, repos, selected, 'Default', labels);
   github.runs.push({ id: 9, status: 'in_progress' });
   // Nothing waits for this Mac yet: the run's jobs are queued later.
   github.asks.length = 0;
@@ -484,6 +491,91 @@ test('a `macos` job gets a VM whose runner carries `macos` and no other label', 
   await round();
   assert.deepEqual(registered(), [['macos']]);
   await manager.stop();
+});
+
+test('the runner carries the configured labels, and takes only jobs that ask among them', async () => {
+  const labels = ['macOS', 'Sand'];
+  const { client, asks, calls } = org(all, repos, [], 'Default', labels);
+  asks.length = 0;
+  asks.push(
+    ['sand'],
+    ['MACOS', 'sand'],
+    ['macos'],
+    ['sand', 'other'],
+    ['self-hosted', 'sand'],
+    ['minitart-macos'],
+    [],
+  );
+  assert.deepEqual(
+    (await client.jobs('octo/app', 9)).map((job) => route(job.labels)),
+    ['macos', 'macos', 'macos', null, null, null, null],
+  );
+  await client.registerRunner('octo/app', 'x', [...LABELS.macos]);
+  const posted = calls.find((call) => call.method === 'POST');
+  assert.deepEqual((posted?.body as { labels: string[] }).labels, labels);
+});
+
+test('a job asking for a configured label gets a VM whose runner carries them all', async () => {
+  const { queue, round, registered, manager } = await selectedRepo(['macos', 'sand']);
+  queue(['sand']);
+  await round();
+  assert.deepEqual(registered(), [['macos', 'sand']]);
+  await manager.stop();
+});
+
+test('labels that cannot be used serve nothing and register nothing', async () => {
+  for (const labels of [
+    ['self-hosted'],
+    ['macos', 'Self-Hosted'],
+    ['LINUX'],
+    ['macos,linux'],
+    [' linux'],
+    [''],
+    [],
+    ['macos', 7],
+    'macos',
+    null,
+    {},
+  ]) {
+    const what = JSON.stringify(labels);
+    const { client, calls } = org(all, repos, [], 'Default', labels);
+    await assert.rejects(client.repos(), /org\.json: labels/, what);
+    await assert.rejects(client.jobs('octo/app', 9), /org\.json: labels/, what);
+    await assert.rejects(
+      client.registerRunner('octo/app', 'x', [...LABELS.macos]),
+      /org\.json: labels/,
+      what,
+    );
+    assert.ok(!calls.some((call) => call.method === 'POST'), what);
+  }
+});
+
+test('the labels are read from org.json, `macos` when it names none', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'minitart-labels-'));
+  const before = process.env['MINITART_HOME'];
+  t.after(() => {
+    if (before === undefined) delete process.env['MINITART_HOME'];
+    else process.env['MINITART_HOME'] = before;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  process.env['MINITART_HOME'] = dir;
+  const jobs = [['macos'], ['sand']].map((labels, id) => ({
+    id,
+    run_id: 9,
+    name: 'x',
+    status: 'queued',
+    created_at: 'x',
+    labels,
+  }));
+  const routed = async (extra: object) => {
+    new Home(dir).writeJson('org.json', { runnerGroup: 'Default', ...extra });
+    const client = new GitHubClient({ repos: async () => [], token: async () => 'x' }, async () =>
+      Response.json({ jobs }),
+    );
+    return (await client.jobs('octo/app', 9)).map((job) => route(job.labels));
+  };
+  assert.deepEqual(await routed({}), ['macos', null]);
+  assert.deepEqual(await routed({ labels: ['sand'] }), [null, 'macos']);
 });
 
 test('eligibility is asked of GitHub now, and only a clear yes is one', async () => {

@@ -15,8 +15,6 @@ import { Home } from './home.ts';
 import { parseDeprecation } from './runner-deadline.ts';
 
 const API = 'https://api.github.com';
-/** All the organization's runners carry: never `self-hosted`, which its Linux jobs ask for. */
-const LABEL = 'macos';
 /** Where the option is kept, beside app.json. */
 const FILE = 'org.json';
 /** A repo with no unfinished run is read this often: the App's rate limit is shared. */
@@ -38,13 +36,29 @@ const ownerOf = (repo: string) => repo.slice(0, repo.indexOf('/'));
 const refused = (error: unknown): error is GitHubError =>
   error instanceof GitHubError && [403, 404].includes(error.status) && error.retryAt === null;
 
-/** The runner group the option names, or null when the option is off. */
-function savedGroup(): string | null {
-  const saved = new Home().readJson(FILE) as { runnerGroup?: unknown } | undefined;
+/** The runner group and labels the option names, or null when the option is off. */
+function savedOption(): { group: string; labels: unknown } | null {
+  const saved = new Home().readJson(FILE) as
+    { runnerGroup?: unknown; labels?: unknown } | undefined;
   if (saved === undefined) return null;
   // Not quietly off: the owner turned it on.
   if (typeof saved.runnerGroup !== 'string') throw new Error(`${FILE} names no runnerGroup`);
-  return saved.runnerGroup;
+  return { group: saved.runnerGroup, labels: saved.labels };
+}
+
+/**
+ * All a runner carries, `macos` when the option names none; null when they cannot be used.
+ * Never `self-hosted` or `linux`, which the organization's other jobs ask for.
+ */
+function usableLabels(labels: unknown = ['macos']): string[] | null {
+  const usable = (label: unknown) =>
+    typeof label === 'string' &&
+    // A comma or a space around it could make GitHub read another label than was checked.
+    /^[^\s,]([^,]*[^\s,])?$/.test(label) &&
+    !['self-hosted', 'linux'].includes(label.toLowerCase());
+  return Array.isArray(labels) && labels.length > 0 && labels.every(usable)
+    ? (labels as string[])
+    : null;
 }
 
 /** Upstream's client, under its name, for main.ts: the organization's when the option is on. */
@@ -53,6 +67,7 @@ export class GitHubClient extends RepoClient {
   readonly #fetch: Fetch;
   /** Null when the option is off. */
   readonly #group: string | null;
+  readonly #usable: string[] | null;
   readonly #warn: (message: string) => void;
   readonly #now: () => number;
   readonly #etags = new Map<string, { etag: string; body: unknown }>();
@@ -65,14 +80,30 @@ export class GitHubClient extends RepoClient {
   constructor(
     auth: Auth,
     fetchImpl: Fetch = fetch,
-    options: { group?: string | null; warn?: (message: string) => void; now?: () => number } = {},
+    options: {
+      group?: string | null;
+      labels?: unknown;
+      warn?: (message: string) => void;
+      now?: () => number;
+    } = {},
   ) {
     super(auth, fetchImpl);
     this.#auth = auth;
     this.#fetch = fetchImpl;
-    this.#group = options.group === undefined ? savedGroup() : options.group;
+    const option = options.group === undefined ? savedOption() : options;
+    this.#group = option?.group ?? null;
+    this.#usable = usableLabels(option?.labels);
     this.#warn = options.warn ?? ((message) => console.warn(`minitart: ${message}`));
     this.#now = options.now ?? Date.now;
+  }
+
+  /** The runners' labels. Unusable ones stop everything that would serve or register. */
+  get #labels(): string[] {
+    if (this.#usable) return this.#usable;
+    throw new Error(
+      `${FILE}: labels must be a list of one or more names, without commas or spaces at ` +
+        'either end, none of them `self-hosted` or `linux`: nothing is served',
+    );
   }
 
   /**
@@ -82,6 +113,7 @@ export class GitHubClient extends RepoClient {
    */
   override async repos(): Promise<Repo[]> {
     if (this.#group === null) return super.repos();
+    void this.#labels; // Unusable labels: throws before GitHub is asked anything.
     const owners = new Map<string, Repo[]>();
     for (const repo of await super.repos()) {
       if (!repo.private) continue;
@@ -152,18 +184,19 @@ export class GitHubClient extends RepoClient {
   }
 
   /**
-   * The runner carries `macos` alone, so only a job that asks for that and nothing else is
-   * this Mac's: it is given minitart's own label, which is what routes it (D08). minitart's
-   * labels are taken off every other job: no VM would ever be given it.
+   * A job whose labels are all among the runner's is this Mac's: it asks the manager for
+   * minitart's own label, which is what routes it (D08). minitart's labels are taken off
+   * every other job: no VM would ever be given it.
    */
   override async jobs(repo: string, runId: number): Promise<Job[]> {
     const jobs = await super.jobs(repo, runId);
     if (this.#group === null) return jobs;
+    const carried = new Set(this.#labels.map((label) => label.toLowerCase()));
     return jobs.map((job) => {
       const takes =
-        job.labels.length > 0 && job.labels.every((label) => label.toLowerCase() === LABEL);
+        job.labels.length > 0 && job.labels.every((label) => carried.has(label.toLowerCase()));
       const labels = takes
-        ? [...job.labels, 'minitart-macos']
+        ? ['minitart-macos']
         : job.labels.filter((label) => !/^minitart-(macos|linux)$/i.test(label));
       return { ...job, labels };
     });
@@ -178,7 +211,12 @@ export class GitHubClient extends RepoClient {
       `/orgs/${ownerOf(repo)}/actions/runners/generate-jitconfig`,
       {
         method: 'POST',
-        body: JSON.stringify({ name, runner_group_id: id, labels: [LABEL], work_folder: '_work' }),
+        body: JSON.stringify({
+          name,
+          runner_group_id: id,
+          labels: this.#labels,
+          work_folder: '_work',
+        }),
       },
     );
     const body = (await (await expectOk(response, 'Registering a runner')).json()) as {

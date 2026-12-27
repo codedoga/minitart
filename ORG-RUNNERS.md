@@ -48,14 +48,30 @@ Do not install with Homebrew: the tap is upstream's, which does not have the opt
 - Runners register on the organization, in the runner group.
 - Every private repo the App is on and the group allows is served, with nothing to turn on.
   Public repos never are.
-- A macOS runner carries one label, `macos`, and a workflow says `runs-on: macos`. A job
-  that also asks for `self-hosted`, `arm64` or `minitart-macos` gets no VM, and the dashboard
-  does not list it as waiting.
+- A macOS runner carries one label, `macos`, or the ones you name (see [Labels](#labels)), and a
+  workflow says `runs-on: macos`. A job that asks for anything the runner does not carry, such
+  as `self-hosted`, gets no VM, and the dashboard does not list it as waiting.
 - minitart runs no Linux jobs: it starts no Linux VM and registers no Linux runner.
 - An idle repo is read once a minute, so its job can wait that long for a VM. A repo with an
   unfinished run is read every round.
 - Before it starts a VM, and again before it registers the runner, minitart asks GitHub
   whether the group still allows the repo. Anything but a yes starts nothing.
+
+## Labels
+
+To give the runners other labels, add `labels` to `~/.minitart/org.json` and restart minitart:
+
+```json
+{ "runnerGroup": "Default", "labels": ["macos", "xcode"] }
+```
+
+The runner carries exactly these, so keep `macos` in the list if workflows say it. A job gets a
+VM only when every label in its `runs-on` is in the list; capitals do not matter. Without
+`labels` the list is `["macos"]`.
+
+`self-hosted` and `linux` are refused, and so is an empty list, anything that is not a list of
+names, and a name with a comma or with a space at either end. minitart then serves and
+registers nothing, and the dashboard says why.
 
 ## The rate limit
 
