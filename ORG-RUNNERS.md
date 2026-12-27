@@ -7,19 +7,37 @@ minitart behaves as the rest of these docs say.
 
 With a GitHub App you already have installed on the organization, put its id, its name as in
 `github.com/apps/<slug>`, and the file of its private key in the first line, and run this on
-the Mac. It replaces the App minitart had, if any.
+the Mac.
 
 ```bash
-APP_ID=<id> SLUG=<slug> KEY=<file>
-mkdir -p ~/.minitart && chmod 700 ~/.minitart
-(umask 077 && jq -n --argjson appId "$APP_ID" --arg slug "$SLUG" --rawfile pem "$KEY" \
-  '{appId: $appId, slug: $slug, htmlUrl: "https://github.com/apps/\($slug)", pem: $pem}' \
-  >~/.minitart/app.json)
-chmod 600 ~/.minitart/app.json
-echo '{"runnerGroup": "Default"}' >~/.minitart/org.json
+(
+  set -e
+  APP_ID=<id> SLUG=<slug> KEY=<file>
+  umask 077
+  dir=~/.minitart
+  for name in app.json org.json; do
+    if [ -e "$dir/$name" ]; then echo "$dir/$name exists: nothing changed" >&2; exit 1; fi
+  done
+  openssl rsa -in "$KEY" -noout
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  new=$(mktemp -d "$dir/setup.XXXXXX")
+  trap 'rm -rf "$new"' EXIT
+  jq -n --arg appId "$APP_ID" --arg slug "$SLUG" --rawfile pem "$KEY" \
+    '{appId: ($appId | tonumber), slug: $slug, htmlUrl: "https://github.com/apps/\($slug)", pem: $pem}' \
+    >"$new/app.json"
+  echo '{"runnerGroup": "Default"}' >"$new/org.json"
+  ln "$new/org.json" "$dir/org.json"
+  ln "$new/app.json" "$dir/app.json" || { rm "$dir/org.json"; exit 1; }
+)
 ```
 
-Then start minitart, or restart it if it is running. The App needs, on the organization,
+It never replaces a file. To change the App or its key, stop minitart and move both
+`~/.minitart/app.json` and `~/.minitart/org.json` aside first.
+
+Then start minitart, or restart it if it is running. The commands do not ask GitHub whether the
+id, key or runner group is right: check that the dashboard lists the repos you expect. The App
+needs, on the organization,
 Self-hosted runners read and write, and on repos, Actions read and Metadata read. To turn
 the option off, delete `~/.minitart/org.json` and `~/.minitart/app.json`.
 

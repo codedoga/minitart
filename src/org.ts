@@ -235,8 +235,15 @@ export class GitHubClient extends RepoClient {
     );
     const found = groups.find((one) => one.name.toLowerCase() === wanted.toLowerCase());
     if (!found) throw new GitHubError(404, `${owner} has no runner group "${wanted}"`);
-    if (found.allows_public_repositories) {
-      throw new GitHubError(403, `runner group "${found.name}" allows public repositories`);
+    // Only a clear answer counts: a field GitHub left out is not a no, nor `all`.
+    if (found.allows_public_repositories !== false) {
+      throw new GitHubError(
+        403,
+        `runner group "${found.name}" allows public repositories, or does not say`,
+      );
+    }
+    if (!['all', 'private', 'selected'].includes(found.visibility)) {
+      throw new GitHubError(403, `runner group "${found.name}" has no known visibility`);
     }
     return found;
   }

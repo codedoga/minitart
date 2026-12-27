@@ -1,9 +1,18 @@
 // The "all repositories" option (ORG-RUNNERS.md): the organization's runners, for every private
 // repo its runner group allows. With it off, minitart is as it is without org.ts.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -23,7 +32,7 @@ interface Group {
 }
 
 /** A GitHub with one organization, one runner group and `repos` the App is installed on. */
-function org(group: Group, repos: Repo[], selected: string[] = [], name = 'Default') {
+function org(group: object, repos: Repo[], selected: string[] = [], name = 'Default') {
   const calls: { method: string; path: string; search: string; body: unknown }[] = [];
   const warnings: string[] = [];
   const runs: { id: number; status: string }[] = [];
@@ -184,23 +193,61 @@ function scratch(t: { after: (fn: () => void) => void }) {
   return dir;
 }
 
-test('the documented setup keeps an App the owner has, for the owner only', (t) => {
+/** The setup block of ORG-RUNNERS.md, run as pasted: no `-e` from outside, in a made-up HOME. */
+function setup(t: { after: (fn: () => void) => void }, existing: string[] = [], key = true) {
   const dir = scratch(t);
-  const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const keyFile = join(dir, 'key.pem');
-  writeFileSync(keyFile, privateKey.export({ type: 'pkcs1', format: 'pem' }));
+  if (key) {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    writeFileSync(keyFile, privateKey.export({ type: 'pkcs1', format: 'pem' }));
+  }
+  // Not `new Home` yet: it makes folders, and what the block leaves behind is what is checked.
+  const made = join(dir, '.minitart');
+  for (const name of existing) {
+    mkdirSync(made, { recursive: true });
+    writeFileSync(join(made, name), `old ${name}`);
+  }
   const doc = readFileSync(new URL('../ORG-RUNNERS.md', import.meta.url), 'utf8');
-  const script = /```bash\n(APP_ID=[\s\S]*?)```/.exec(doc)?.[1] ?? '';
-  const said = execFileSync(
+  const script = /```bash\n(\(\n[\s\S]*?)```/.exec(doc)?.[1];
+  assert.ok(script, 'the setup block');
+  const { status } = spawnSync(
     'bash',
-    ['-ec', script.replace('<id>', '42').replace('<slug>', 'made-up').replace('<file>', keyFile)],
-    { env: { ...process.env, HOME: dir }, encoding: 'utf8' },
+    ['-c', script.replace('<id>', '42').replace('<slug>', 'made-up').replace('<file>', keyFile)],
+    { env: { ...process.env, HOME: dir } },
   );
-  assert.equal(said, '');
-  const home = new Home(join(dir, '.minitart'));
+  const files = existsSync(made) ? readdirSync(made).sort() : [];
+  // Read before `new Home`, which sets it itself.
+  const mode = existsSync(made) ? statSync(made).mode & 0o777 : null;
+  return { status, files, mode, home: new Home(made) };
+}
+
+test('the documented setup keeps an App the owner has, for the owner only', (t) => {
+  const { status, home, files, mode } = setup(t);
+  assert.equal(status, 0);
+  assert.deepEqual(files, ['app.json', 'org.json']);
+  assert.equal(mode, 0o700);
   assert.equal(statSync(home.path('app.json')).mode & 0o777, 0o600);
+  assert.equal(statSync(home.path('org.json')).mode & 0o777, 0o600);
   assert.equal(parseAppCredentials(home.readJson('app.json'))?.appId, 42);
   assert.deepEqual(home.readJson('org.json'), { runnerGroup: 'Default' });
+});
+
+test('a setup that fails says so, replaces no file and creates neither', (t) => {
+  const cases: [string[], boolean][] = [
+    [[], false],
+    [['app.json'], false],
+    [['app.json'], true],
+    [['org.json'], true],
+  ];
+  for (const [existing, key] of cases) {
+    const what = `${existing.join() || 'no files'}, ${key ? 'a key' : 'no key'}`;
+    const { status, home, files } = setup(t, existing, key);
+    assert.notEqual(status, 0, what);
+    assert.deepEqual(files, existing, what);
+    for (const name of existing) {
+      assert.equal(readFileSync(home.path(name), 'utf8'), `old ${name}`, what);
+    }
+  }
 });
 
 test('without org.json, what GitHub is asked is what upstream asks', async (t) => {
@@ -314,6 +361,7 @@ async function selectedRepo() {
   };
   await round();
   return {
+    group: some as unknown as Record<string, unknown>,
     selected,
     tart,
     manager,
@@ -373,4 +421,55 @@ test('eligibility is asked of GitHub now, and only a clear yes is one', async ()
   assert.equal(await org(all, repos).client.eligible('octo/gone'), false);
   assert.equal(await org(open, repos).client.eligible('octo/app'), false);
   await assert.rejects(org(all, repos).client.registerRunner('octo/public', 'x', []), /not allow/);
+});
+
+/** Answers that do not say a group is closed to public repos, and whom it is for. */
+const unclear: [string, Record<string, unknown>][] = [
+  ['no allows_public_repositories', { visibility: 'all' }],
+  ['a null allows_public_repositories', { visibility: 'all', allows_public_repositories: null }],
+  ['no visibility', { allows_public_repositories: false }],
+  ['an unknown visibility', { visibility: 'some', allows_public_repositories: false }],
+];
+
+test('a group GitHub does not describe in full serves nothing and registers nothing', async () => {
+  for (const [what, group] of unclear) {
+    const { client, names, calls, warnings } = org(group, repos, ['octo/app']);
+    assert.deepEqual(await names(), [], what);
+    assert.match(warnings[0] ?? '', /runner group "Default"/, what);
+    assert.equal(await client.eligible('octo/app'), false, what);
+    await assert.rejects(client.registerRunner('octo/app', 'x', []), /runner group/, what);
+    assert.ok(!calls.some((call) => call.method === 'POST'), what);
+  }
+  for (const visibility of ['all', 'private', 'selected']) {
+    const group = { visibility, allows_public_repositories: false };
+    assert.equal(await org(group, repos, ['octo/app']).client.eligible('octo/app'), true);
+  }
+});
+
+test('access revoked and the group then half described: no VM, no runner', async () => {
+  for (const [what, answer] of unclear) {
+    for (const booting of [false, true]) {
+      const { group, selected, queue, round, settle, tart, posts, manager } = await selectedRepo();
+      const revoke = () => {
+        selected.length = 0;
+        for (const key of Object.keys(group)) delete group[key];
+        Object.assign(group, answer);
+      };
+      tart.agentDown = booting;
+      if (!booting) revoke();
+      queue();
+      await round();
+      if (booting) {
+        assert.equal(tart.vms.size, 2, what);
+        revoke();
+        tart.agentDown = false;
+        await settle();
+      } else {
+        assert.equal(tart.networks.length, 0, what);
+      }
+      assert.equal(posts(), 0, what);
+      assert.deepEqual([...tart.vms.keys()], ['minitart-base-macos'], what);
+      await manager.stop();
+    }
+  }
 });
