@@ -37,7 +37,7 @@ import {
   type FirstStartDeps,
 } from './first-start.ts';
 import { AppAuth, appIdentity, parseAppCredentials, type AppCredentials } from './github/app.ts';
-import { GitHubClient } from './github/client.ts';
+import { GitHubClient } from './org.ts';
 import { ApiMeter, type ApiUsage } from './github/meter.ts';
 import type { GitHub } from './github/types.ts';
 import { Home } from './home.ts';

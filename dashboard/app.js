@@ -303,7 +303,7 @@ function render() {
               repo.fullName,
               repo.error ? h('span', { class: 'note' }, status('fix', repo.error)) : null,
             ),
-            repo.state !== 'public'
+            repo.state !== 'public' && !repo.fixed
               ? h(
                   'button',
                   { type: 'button', class: 'quiet', onclick: () => toggleServed(repo) },
@@ -318,7 +318,9 @@ function render() {
   help.replaceChildren();
   if (state.app) {
     help.append(
-      'A repo is served when the GitHub App is installed on it and it is turned on here. ',
+      repos.some((repo) => repo.fixed)
+        ? 'Every private repo the organization’s runner group allows is served. '
+        : 'A repo is served when the GitHub App is installed on it and it is turned on here. ',
       h(
         'a',
         { href: `${state.app.htmlUrl}/installations/new`, target: '_blank', rel: 'noreferrer' },
@@ -529,7 +531,13 @@ function drawReposToday() {
             h('span', { class: 'muted num' }, now ? `${now} running` : ''),
           );
         })
-      : [empty(state.settings.repos.length ? 'No jobs yet today.' : 'No repo is served yet.')]),
+      : [
+          empty(
+            state.settings.repos.length || state.repos.some((repo) => repo.fixed)
+              ? 'No jobs yet today.'
+              : 'No repo is served yet.',
+          ),
+        ]),
   );
 }
 

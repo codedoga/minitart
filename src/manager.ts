@@ -190,6 +190,8 @@ export interface RepoView {
   private: boolean;
   /** `watching`; `off` until the owner turns it on; `public` when public repos are skipped. */
   state: 'watching' | 'off' | 'public';
+  /** GitHub alone says whether it is served: there is nothing to turn on or off. */
+  fixed?: boolean;
   error: string | null;
 }
 
@@ -732,7 +734,8 @@ export class Manager {
     const jobs = [...this.#jobs.values()].flat();
     for (const job of jobs) {
       const vm = job.runnerName ? this.#vms.get(job.runnerName) : undefined;
-      if (!vm || vm.repo !== job.repo) continue;
+      if (!vm || (vm.repo !== job.repo && !this.#shareRunners(vm.repo, job.repo))) continue;
+      vm.repo = job.repo;
       vm.job = refOf(job);
       vm.run = { id: job.runId, attempt: job.runAttempt };
       if (job.status === 'in_progress' && vm.status === 'waiting') this.#setStatus(vm, 'running');
@@ -799,6 +802,20 @@ export class Manager {
             : `This Mac has ${gb(Math.max(0, leftMb))} GB of memory to spare and a ${KIND[launch.pool]} VM needs ${gb(needMb)} GB`;
           this.#shortFor = memory.pressure ? null : launch.pool;
           break;
+        }
+        // The list of repos can be a minute old. Anything but a yes starts nothing.
+        if (github.eligible) {
+          try {
+            if (!(await github.eligible(launch.repo))) {
+              this.#say('info', `${launch.repo}: no longer served; no VM is started`);
+              this.#reposAt = -Infinity;
+              continue;
+            }
+          } catch (error) {
+            this.#githubFailed(error);
+            continue;
+          }
+          if (this.#stopping || this.#draining) break;
         }
         leftMb -= needMb;
         this.#launch(github, launch.repo, launch.pool);
@@ -905,6 +922,7 @@ export class Manager {
         fullName: repo.fullName,
         private: repo.private,
         state: this.#repoState(repo),
+        ...(repo.served ? { fixed: true } : {}),
         error: this.#repoErrors.get(repo.fullName) ?? null,
       })),
       settings: this.#settings,
@@ -1095,12 +1113,19 @@ export class Manager {
   }
 
   #repoState(repo: Repo): RepoView['state'] {
+    if (repo.served) return 'watching';
     if (!repo.private && !this.#settings.allowPublicRepos) return 'public';
     // GitHub's names ignore case, and a repo can be renamed in case only.
     const name = repo.fullName.toLowerCase();
     return this.#settings.repos.some((listed) => listed.toLowerCase() === name)
       ? 'watching'
       : 'off';
+  }
+
+  /** Whether a runner started for one repo can be given the other's job: org.ts's runners. */
+  #shareRunners(a: string, b: string): boolean {
+    const owner = (name: string) => name.slice(0, name.indexOf('/'));
+    return owner(a) === owner(b) && this.#repos.some((repo) => repo.served && repo.fullName === b);
   }
 
   #limits(): Record<Pool, number> {

@@ -5,6 +5,8 @@ export interface Repo {
   /** `owner/name`. */
   fullName: string;
   private: boolean;
+  /** Served without being turned on by hand, by an organization's runner (org.ts). */
+  served?: boolean;
 }
 
 export type JobStatus = 'queued' | 'in_progress' | 'completed' | 'waiting' | 'pending';
@@ -37,6 +39,8 @@ export interface Job {
 export interface GitHub {
   /** The repos the App is installed on. Which of them are served is the owner's list (D03). */
   repos(): Promise<Repo[]>;
+  /** Whether a repo is still served, asked just before a VM is started for it (org.ts). */
+  eligible?(repo: string): Promise<boolean>;
   /** Ids of the workflow runs that have not completed. */
   activeRuns(repo: string): Promise<number[]>;
   jobs(repo: string, runId: number): Promise<Job[]>;
