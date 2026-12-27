@@ -50,9 +50,15 @@ jobs:
         run: |
           node scripts/sync-upstream.mjs plan "$RUNNER_TEMP/releases.json" "$UPSTREAM" > "$RUNNER_TEMP/plan"
           tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/plan"
-      # A tag can be moved after its release: the commit itself must be three days old.
+      # A tag can be moved after its release: the commit itself must be three days old, and
+      # still on main.
       - if: steps.plan.outputs.target != ''
         run: |
+          status=$(gh api "repos/zurfyx/minitart/compare/$TARGET...main" --jq .status)
+          if [ "$status" != ahead ] && [ "$status" != identical ]; then
+            echo "The release's commit is not on upstream main: do not merge it by hand either."
+            exit 1
+          fi
           gh api "repos/zurfyx/minitart/actions/runs?head_sha=$TARGET&event=push&branch=main" > "$RUNNER_TEMP/runs.json"
           node scripts/sync-upstream.mjs aged "$RUNNER_TEMP/runs.json"
         env:
@@ -129,7 +135,7 @@ jobs:
     steps:
       - run: |
           title='Upstream sync failed'
-          body="Nothing was pushed, and the Mac stays on the last good version. Merge upstream $TAG by hand (FORK.md): $RUN"
+          body="Nothing was pushed, and the Mac stays on the last good version. See why before merging $TAG by hand (FORK.md): $RUN"
           number=$(gh issue list --state open --json number,title --jq "map(select(.title == \"$title\"))[0].number // empty")
           if [ -n "$number" ]; then
             gh issue comment "$number" --body "$body"

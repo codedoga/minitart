@@ -81,7 +81,9 @@ Tart, Softnet and anything that needs `sudo` are still upgraded by hand.
 
 ## When the sync fails
 
-The Mac stays on the last good version. Merge the release the run names, and open a pull request:
+The Mac stays on the last good version. Read the run first. **If it says the release's commit is
+too new or not on upstream's `main`, do not merge it:** its tag may have been moved onto other
+code. For a conflict or a failing test, merge the release the run names, and open a pull request:
 
 ```bash
 git fetch origin

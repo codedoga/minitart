@@ -97,7 +97,9 @@ function main([command, ...args]) {
     for (const [key, value] of Object.entries(planned ?? {})) console.log(`${key}=${value}`);
   } else if (command === 'aged' && args.length === 1) {
     if (!oldEnough(JSON.parse(readFileSync(args[0], 'utf8')), Date.now())) {
-      throw new Error('The release is not of a commit on upstream main for three days: not taken');
+      throw new Error(
+        "The release's commit is not three days old on upstream main: not taken. Do not merge it by hand either.",
+      );
     }
   } else if (command === 'merge' && args.length === 5) {
     const [upstream, base, tag, target, tree] = args;
