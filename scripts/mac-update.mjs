@@ -17,6 +17,7 @@ import { Running, serviceArgs } from '../src/upgrade.ts';
 const LABEL = 'sh.rovira.minitart.update';
 /** Upstream releases most days, so this long without a sync means the workflow stopped. */
 const STALE_DAYS = 14;
+const UNATTENDED = fileURLToPath(new URL('unattended', import.meta.url));
 const PATHS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
 /** Two seconds apart: a minitart that is restarting is asked for a minute. */
 const TRIES = 30;
@@ -28,9 +29,9 @@ export async function update({
   print = (line) => console.log(`${new Date().toISOString()} ${line}`),
   sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
 }) {
-  const run = (command, args) =>
+  const run = (command, args, childEnv = env) =>
     new Promise((resolve) => {
-      const child = spawn(command, args, { env, stdio });
+      const child = spawn(command, args, { env: childEnv, stdio });
       child.on('error', () => resolve(false));
       child.on('close', (code) => resolve(code === 0));
     });
@@ -99,7 +100,9 @@ export async function update({
     return false;
   };
 
-  if (await run(process.execPath, [main, 'upgrade'])) {
+  // `upgrade` runs `doctor --fix`, whose root fixes are the owner's: its `sudo` is one that refuses.
+  const path = `${UNATTENDED}${delimiter}${env.PATH}`;
+  if (await run(process.execPath, [main, 'upgrade'], { ...env, PATH: path })) {
     if (await patiently(async () => (await running.vms()) !== null)) {
       print('Upgraded, and the dashboard answers.');
       return 0;

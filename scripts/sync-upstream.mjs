@@ -1,7 +1,8 @@
 // The git half of the fork's daily sync (.github/workflows/sync-upstream.yml, FORK.md).
 //
-//   plan <releases.json> <upstream>   what to merge: base, tag, target and tree, or nothing
+//   pick <releases.json> <upstream>   the release to merge: tag and target, or nothing
 //   aged <runs.json>                  fails unless that commit has been public long enough
+//   plan <tag> <target>               merges it: base, tag, target and tree
 //   merge <upstream> <base> <tag> <target> <tree>   that merge again, refused if the tree differs
 //
 // Neither runs anything from upstream, and neither pushes.
@@ -60,21 +61,27 @@ function mergeInto(cwd, tag, target) {
     );
   } catch (error) {
     // git names the conflicting files on stdout.
-    throw new Error(`git merge of ${tag} failed:\n${error.stdout}${error.stderr}`, {
+    throw new Error(`git merge of ${tag} (${target}) failed:\n${error.stdout}${error.stderr}`, {
       cause: error,
     });
   }
   return git(cwd, 'rev-parse', 'HEAD^{tree}');
 }
 
-export function plan({ cwd, releases, upstream, now = Date.now() }) {
+/** The release there is to merge, and its commit, or null. Merges nothing. */
+export function candidate({ cwd, releases, upstream, now = Date.now() }) {
   const tag = pickRelease(releases, now);
   if (tag === null) return null;
   git(cwd, 'fetch', '--quiet', '--no-tags', upstream, `refs/tags/${tag}`);
   const target = git(cwd, 'rev-parse', 'FETCH_HEAD^{commit}');
-  const base = git(cwd, 'rev-parse', 'HEAD');
   // Already in: `merge-base` of the two is the release itself.
-  if (git(cwd, 'merge-base', base, target) === target) return null;
+  if (git(cwd, 'merge-base', 'HEAD', target) === target) return null;
+  return { tag, target };
+}
+
+/** Merges a commit that passed the checks, to say what `merge` has to make again. */
+export function plan({ cwd, tag, target }) {
+  const base = git(cwd, 'rev-parse', 'HEAD');
   return { base, tag, target, tree: mergeInto(cwd, tag, target) };
 }
 
@@ -90,11 +97,15 @@ export function merge({ cwd, upstream, base, tag, target, tree }) {
 
 function main([command, ...args]) {
   const cwd = process.cwd();
-  if (command === 'plan' && args.length === 2) {
+  // As GITHUB_OUTPUT takes it. No lines: nothing to merge.
+  const output = (values) => {
+    for (const [key, value] of Object.entries(values ?? {})) console.log(`${key}=${value}`);
+  };
+  if (command === 'pick' && args.length === 2) {
     const releases = JSON.parse(readFileSync(args[0], 'utf8'));
-    const planned = plan({ cwd, releases, upstream: args[1] });
-    // As GITHUB_OUTPUT takes it. No lines: nothing to merge.
-    for (const [key, value] of Object.entries(planned ?? {})) console.log(`${key}=${value}`);
+    output(candidate({ cwd, releases, upstream: args[1] }));
+  } else if (command === 'plan' && args.length === 2) {
+    output(plan({ cwd, tag: args[0], target: args[1] }));
   } else if (command === 'aged' && args.length === 1) {
     if (!oldEnough(JSON.parse(readFileSync(args[0], 'utf8')), Date.now())) {
       throw new Error(
@@ -106,7 +117,7 @@ function main([command, ...args]) {
     merge({ cwd, upstream, base, tag, target, tree });
   } else {
     throw new Error(
-      'Usage: plan <releases.json> <upstream> | aged <runs.json> | merge <upstream> <base> <tag> <target> <tree>',
+      'Usage: pick <releases.json> <upstream> | aged <runs.json> | plan <tag> <target> | merge <upstream> <base> <tag> <target> <tree>',
     );
   }
 }

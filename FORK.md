@@ -12,21 +12,26 @@ it current, and neither is on until you set it up.
 
 ## Set up the sync
 
-In this order: `release.yml` runs on every push to `main`, so it is off before anything pushes.
+In this order. Actions is on in the fork and `release.yml` runs on every push to `main`, so
+upstream's workflows are turned off **before the pull request that adds the sync is merged**.
+The sync itself does nothing until step 4.
 
-1. Merge the pull request that adds the sync, while Actions has not been enabled yet.
-2. On github.com, open the fork's **Actions** tab and enable workflows.
-3. Turn off upstream's publishing and PR workflows, and turn on Issues:
+1. Turn off upstream's publishing and PR workflows (`CI` stays), and turn on Issues:
 
    ```bash
    R=codedoga/minitart
    for w in release.yml release-app.yml pr.yml live-site.yml; do gh workflow disable "$w" -R $R; done
    gh repo edit $R --enable-issues
+   gh workflow list -R $R --all
    ```
 
-4. Make the `sync` environment, for `main` only, and give it a new write deploy key:
+   Go on only when `Release`, `Release app`, `PR` and `Live site` all say `disabled_manually`.
+
+2. Merge the pull request.
+3. Make the `sync` environment, for `main` only, and give it a new write deploy key:
 
    ```bash
+   R=codedoga/minitart
    gh api -X PUT repos/$R/environments/sync --input - <<'JSON'
    {"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}
    JSON
@@ -39,9 +44,11 @@ In this order: `release.yml` runs on every push to `main`, so it is off before a
    rm -r "$d"
    ```
 
-5. Turn the schedule on, and try it once:
+4. Turn the sync on, and try it once:
 
    ```bash
+   R=codedoga/minitart
+   gh variable set SYNC_ENABLED -R $R --body true
    gh workflow enable sync-upstream.yml -R $R
    gh workflow run sync-upstream.yml -R $R
    gh run watch -R $R
@@ -77,20 +84,25 @@ It runs at 04:30, and logs to `~/.minitart/logs/update.log`. To run it now:
 `launchctl kickstart gui/$(id -u)/sh.rovira.minitart.update`. To remove it:
 `launchctl bootout gui/$(id -u)/sh.rovira.minitart.update` and delete the plist.
 
-Tart, Softnet and anything that needs `sudo` are still upgraded by hand.
+Tart, Softnet and anything that needs `sudo` are still upgraded by hand: the updater runs no
+`sudo`. When the log says a fix was not run, run `node src/main.ts doctor --fix` in the checkout.
 
 ## When the sync fails
 
 The Mac stays on the last good version. Read the run first. **If it says the release's commit is
 too new or not on upstream's `main`, do not merge it:** its tag may have been moved onto other
-code. For a conflict or a failing test, merge the release the run names, and open a pull request:
+code. For a conflict or a failing test, the commit has passed both checks. Merge that commit, not
+the tag, which may have moved since: `<sha>` is in the run's `git merge of <tag> (<sha>) failed`
+line, or is `TARGET` in the `test` job's log. Then open a pull request:
 
 ```bash
 git fetch origin
-git fetch https://github.com/zurfyx/minitart.git refs/tags/<tag>
-git switch -c sync/<tag> origin/main
-git merge --no-ff -m "Sync upstream <tag>" FETCH_HEAD
+git fetch https://github.com/zurfyx/minitart.git main
+git merge-base --is-ancestor <sha> FETCH_HEAD && git switch -c sync/<tag> origin/main &&
+  git merge --no-ff -m "Sync upstream <tag>" <sha>
 ```
+
+If nothing happens, `<sha>` is no longer on upstream's `main`: do not merge it.
 
 Merge it with a merge commit: never rebase or squash a sync, the Mac pulls with `--ff-only`.
 

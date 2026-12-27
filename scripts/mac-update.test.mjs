@@ -12,11 +12,12 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, test } from 'node:test';
 import { agentPlist, update } from './mac-update.mjs';
@@ -25,6 +26,19 @@ import { agentPlist, update } from './mac-update.mjs';
 // folder, on the repository being pushed.
 for (const key of Object.keys(process.env)) if (key.startsWith('GIT_')) delete process.env[key];
 
+const HOST_TOOLS = [
+  'launchctl',
+  'osascript',
+  'sudo',
+  'brew',
+  'tart',
+  'softnet',
+  'tailscale',
+  'pmset',
+  'defaults',
+  'fdesetup',
+];
+const realGit = execFileSync('/bin/sh', ['-c', 'command -v git'], { encoding: 'utf8' }).trim();
 const temp = realpathSync(mkdtempSync(join(tmpdir(), 'update-')));
 const servers = [];
 after(() => {
@@ -91,14 +105,22 @@ function mac(name, port, { behind = true, diverged = false, service = true, sync
   const bin = join(dir, 'bin');
   const calls = join(dir, 'calls');
   mkdirSync(bin);
-  for (const program of ['launchctl', 'osascript']) {
+  // The whole PATH of the run: git, and a recorder for each host tool the real upgrade and its
+  // `doctor --fix` ask for. Nothing falls through to this Mac's.
+  const answers = {
     // `launchctl print` asks whether Homebrew's service is loaded: it is not.
+    launchctl: '[ "$1" != print ]',
+    // A Mac that sleeps: a fix that wants root.
+    pmset: 'echo " sleep 10"',
+  };
+  for (const program of HOST_TOOLS) {
     writeFileSync(
       join(bin, program),
-      `#!/bin/sh\necho "${program} $1" >> "${calls}"\n[ "$1" != print ]\n`,
+      `#!/bin/sh\necho "${program} $1" >> "${calls}"\n${answers[program] ?? ''}\n`,
     );
     chmodSync(join(bin, program), 0o755);
   }
+  symlinkSync(realGit, join(bin, 'git'));
   const home = join(dir, 'home');
   if (service) {
     mkdirSync(join(home, 'Library', 'LaunchAgents'), { recursive: true });
@@ -108,7 +130,7 @@ function mac(name, port, { behind = true, diverged = false, service = true, sync
       strings.map((value) => `<string>${value}</string>`).join('\n'),
     );
   }
-  const env = { ...process.env, HOME: home, PATH: `${bin}${delimiter}${process.env.PATH}` };
+  const env = { ...process.env, HOME: home, PATH: bin };
   delete env.MINITART_HOME;
   delete env.MINITART_PORT;
   const said = [];
@@ -160,6 +182,15 @@ test('behind, it upgrades and checks that the dashboard answers', async () => {
   assert.match(host.calls(), /launchctl bootstrap/);
   assert.match(host.said.join('\n'), /dashboard answers/);
   assert.doesNotMatch(host.calls(), /osascript/);
+});
+
+test('unattended, it asks for no root: those fixes stay manual', async () => {
+  const { port } = await minitart();
+  const host = mac('rootless', port);
+  assert.equal(await host.run(), 0);
+  // `doctor --fix` ran, and found what wants root.
+  assert.match(host.calls(), /^pmset /m);
+  assert.doesNotMatch(host.calls(), /^sudo /m);
 });
 
 test('not behind, it touches nothing', async () => {

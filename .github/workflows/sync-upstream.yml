@@ -29,13 +29,14 @@ env:
 jobs:
   plan:
     name: plan
-    if: github.ref == 'refs/heads/main' && github.repository != 'zurfyx/minitart'
+    # Off until the owner has set the fork up (FORK.md): merging this file starts nothing.
+    if: vars.SYNC_ENABLED == 'true' && github.ref == 'refs/heads/main' && github.repository != 'zurfyx/minitart'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     outputs:
       base: ${{ steps.plan.outputs.base }}
-      tag: ${{ steps.plan.outputs.tag }}
+      tag: ${{ steps.pick.outputs.tag }}
       target: ${{ steps.plan.outputs.target }}
       tree: ${{ steps.plan.outputs.tree }}
     steps:
@@ -46,13 +47,13 @@ jobs:
       - run: gh api 'repos/zurfyx/minitart/releases?per_page=100' > "$RUNNER_TEMP/releases.json"
         env:
           GH_TOKEN: ${{ github.token }}
-      - id: plan
+      - id: pick
         run: |
-          node scripts/sync-upstream.mjs plan "$RUNNER_TEMP/releases.json" "$UPSTREAM" > "$RUNNER_TEMP/plan"
-          tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/plan"
+          node scripts/sync-upstream.mjs pick "$RUNNER_TEMP/releases.json" "$UPSTREAM" > "$RUNNER_TEMP/pick"
+          tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/pick"
       # A tag can be moved after its release: the commit itself must be three days old, and
-      # still on main.
-      - if: steps.plan.outputs.target != ''
+      # still on main. Checked before the merge, so that only a checked commit can conflict.
+      - if: steps.pick.outputs.target != ''
         run: |
           status=$(gh api "repos/zurfyx/minitart/compare/$TARGET...main" --jq .status)
           if [ "$status" != ahead ] && [ "$status" != identical ]; then
@@ -63,7 +64,15 @@ jobs:
           node scripts/sync-upstream.mjs aged "$RUNNER_TEMP/runs.json"
         env:
           GH_TOKEN: ${{ github.token }}
-          TARGET: ${{ steps.plan.outputs.target }}
+          TARGET: ${{ steps.pick.outputs.target }}
+      - id: plan
+        if: steps.pick.outputs.target != ''
+        run: |
+          node scripts/sync-upstream.mjs plan "$TAG" "$TARGET" > "$RUNNER_TEMP/plan"
+          tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/plan"
+        env:
+          TAG: ${{ steps.pick.outputs.tag }}
+          TARGET: ${{ steps.pick.outputs.target }}
 
   test:
     name: test

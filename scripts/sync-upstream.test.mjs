@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { merge, oldEnough, pickRelease, plan } from './sync-upstream.mjs';
+import { candidate, merge, oldEnough, pickRelease, plan } from './sync-upstream.mjs';
 
 const NOW = Date.parse('2026-06-10T00:00:00Z');
 const release = (tag, date, more = {}) => ({ tag_name: tag, published_at: date, ...more });
@@ -56,14 +56,18 @@ function world(name, { fork, upstream: change }) {
 
 const releases = [release('v0.0.2', '2026-06-01T00:00:00Z')];
 
+/** The plan job: pick, check that the commit may be taken, and only then merge. */
+function planJob(repos, eligible = () => true) {
+  const cwd = repos.clone('plan');
+  const picked = candidate({ cwd, releases, upstream: repos.upstream, now: NOW });
+  if (picked === null) return null;
+  if (!eligible(picked.target)) throw new Error('not eligible');
+  return plan({ cwd, ...picked });
+}
+
 /** plan, test, push: a job that throws stops the ones after it, as `needs` does. */
-function sync(repos, testsPass) {
-  const planned = plan({
-    cwd: repos.clone('plan'),
-    releases,
-    upstream: repos.upstream,
-    now: NOW,
-  });
+function sync(repos, testsPass, eligible) {
+  const planned = planJob(repos, eligible);
   if (planned === null) return null;
   const testing = repos.clone('test');
   merge({ cwd: testing, upstream: repos.upstream, ...planned });
@@ -121,6 +125,25 @@ test('a release that conflicts leaves main unchanged', () => {
   assert.equal(repos.head(), before);
 });
 
+test('a conflicting tag moved onto a commit that may not be taken is never merged', () => {
+  const repos = world('moved', { fork: ['code', 'ours'], upstream: ['code', 'theirs'] });
+  const released = git(repos.upstream, 'rev-parse', 'v0.0.2^{commit}');
+  commit(repos.upstream, 'code', 'evil');
+  git(repos.upstream, 'tag', '-f', '-am', 'moved', 'v0.0.2');
+  const before = repos.head();
+  // It fails as not eligible, not as a conflict: nothing invites merging it by hand.
+  assert.throws(
+    () =>
+      sync(
+        repos,
+        () => true,
+        (target) => target === released,
+      ),
+    /not eligible/,
+  );
+  assert.equal(repos.head(), before);
+});
+
 test('a release with a failing test leaves main unchanged', () => {
   const repos = world('red', { fork: ['ours', 'fork'], upstream: ['theirs', 'broken'] });
   const before = repos.head();
@@ -133,7 +156,7 @@ test('a release with a failing test leaves main unchanged', () => {
 
 test('a merge that is not the planned tree is refused', () => {
   const repos = world('tree', { fork: ['ours', 'fork'], upstream: ['theirs', 'new'] });
-  const planned = plan({ cwd: repos.clone('plan'), releases, upstream: repos.upstream, now: NOW });
+  const planned = planJob(repos);
   assert.throws(
     () =>
       merge({
@@ -153,6 +176,11 @@ test('the workflow gives upstream code no key, and runs none where the key is', 
   );
   const job = (name) => new RegExp(`\\n  ${name}:\\n([\\s\\S]*?)(?=\\n  \\w+:\\n|$)`).exec(text)[1];
   for (const name of ['plan', 'test', 'report']) assert.doesNotMatch(job(name), /secrets\./);
+  // The commit is checked before anything merges it, so a conflict is only ever a checked one.
+  const planning = job('plan');
+  assert.ok(planning.indexOf('mjs aged ') > planning.indexOf('mjs pick '));
+  assert.ok(planning.indexOf('mjs plan ') > planning.indexOf('mjs aged '));
+  assert.match(planning, /vars\.SYNC_ENABLED == 'true'/);
   assert.match(job('push'), /needs: \[plan, test\]/);
   assert.match(job('push'), /secrets\.SYNC_DEPLOY_KEY/);
   assert.doesNotMatch(job('push'), /pnpm|npm |corepack|setup-node/);

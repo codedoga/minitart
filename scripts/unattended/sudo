@@ -1,0 +1,5 @@
+#!/bin/sh
+# What the nightly update's `doctor --fix` gets for sudo (mac-update.mjs): nothing runs as root
+# unattended, even on a Mac where sudo asks for no password.
+echo "Not run unattended, run it in Terminal: node src/main.ts doctor --fix" >&2
+exit 1
