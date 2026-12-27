@@ -7,12 +7,12 @@ minitart behaves as the rest of these docs say.
 
 With a GitHub App you already have installed on the organization, put its id, its name as in
 `github.com/apps/<slug>`, and the file of its private key in the first line, and run this on
-the Mac.
+the Mac. Keep the quotes, and give the key file's full path: `~` is not expanded inside them.
 
 ```bash
 (
   set -e
-  APP_ID=<id> SLUG=<slug> KEY=<file>
+  APP_ID='<id>' SLUG='<slug>' KEY='<file>'
   umask 077
   dir=~/.minitart
   for name in app.json org.json; do

@@ -194,9 +194,15 @@ function scratch(t: { after: (fn: () => void) => void }) {
 }
 
 /** The setup block of ORG-RUNNERS.md, run as pasted: no `-e` from outside, in a made-up HOME. */
-function setup(t: { after: (fn: () => void) => void }, existing: string[] = [], key = true) {
+function setup(
+  t: { after: (fn: () => void) => void },
+  existing: string[] = [],
+  key = true,
+  keyName = 'key.pem',
+  edited = true,
+) {
   const dir = scratch(t);
-  const keyFile = join(dir, 'key.pem');
+  const keyFile = join(dir, keyName);
   if (key) {
     const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
     writeFileSync(keyFile, privateKey.export({ type: 'pkcs1', format: 'pem' }));
@@ -210,11 +216,13 @@ function setup(t: { after: (fn: () => void) => void }, existing: string[] = [], 
   const doc = readFileSync(new URL('../ORG-RUNNERS.md', import.meta.url), 'utf8');
   const script = /```bash\n(\(\n[\s\S]*?)```/.exec(doc)?.[1];
   assert.ok(script, 'the setup block');
-  const { status } = spawnSync(
-    'bash',
-    ['-c', script.replace('<id>', '42').replace('<slug>', 'made-up').replace('<file>', keyFile)],
-    { env: { ...process.env, HOME: dir } },
-  );
+  const filled = script
+    .replace('<id>', '42')
+    .replace('<slug>', 'made-up')
+    .replace('<file>', keyFile);
+  const { status } = spawnSync('bash', ['-c', edited ? filled : script], {
+    env: { ...process.env, HOME: dir },
+  });
   const files = existsSync(made) ? readdirSync(made).sort() : [];
   // Read before `new Home`, which sets it itself.
   const mode = existsSync(made) ? statSync(made).mode & 0o777 : null;
@@ -248,6 +256,18 @@ test('a setup that fails says so, replaces no file and creates neither', (t) => 
       assert.equal(readFileSync(home.path(name), 'utf8'), `old ${name}`, what);
     }
   }
+});
+
+test('the documented setup takes a key path with a space and parentheses', (t) => {
+  const { status, files } = setup(t, [], true, 'app (1).pem');
+  assert.equal(status, 0);
+  assert.deepEqual(files, ['app.json', 'org.json']);
+});
+
+test('the documented setup run with its placeholders unedited creates neither file', (t) => {
+  const { status, files } = setup(t, [], true, 'key.pem', false);
+  assert.notEqual(status, 0);
+  assert.deepEqual(files, []);
 });
 
 test('without org.json, what GitHub is asked is what upstream asks', async (t) => {
