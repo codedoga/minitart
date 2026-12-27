@@ -5,15 +5,23 @@ minitart behaves as the rest of these docs say.
 
 ## Set it up
 
-In a checkout of this fork, with a GitHub App you already have installed on the organization:
+With a GitHub App you already have installed on the organization, put its id, its name as in
+`github.com/apps/<slug>`, and the file of its private key in the first line, and run this on
+the Mac. It replaces the App minitart had, if any.
 
 ```bash
-node src/org.ts connect --app-id <id> --key <file> --runner-group Default
+APP_ID=<id> SLUG=<slug> KEY=<file>
+mkdir -p ~/.minitart && chmod 700 ~/.minitart
+(umask 077 && jq -n --argjson appId "$APP_ID" --arg slug "$SLUG" --rawfile pem "$KEY" \
+  '{appId: $appId, slug: $slug, htmlUrl: "https://github.com/apps/\($slug)", pem: $pem}' \
+  >~/.minitart/app.json)
+chmod 600 ~/.minitart/app.json
+echo '{"runnerGroup": "Default"}' >~/.minitart/org.json
 ```
 
-Do this before `node src/main.ts start`, or restart minitart after it. The App needs, on the
-organization, Self-hosted runners read and write, and on repos, Actions read and Metadata
-read. To turn the option off, delete `~/.minitart/org.json` and `~/.minitart/app.json`.
+Then start minitart, or restart it if it is running. The App needs, on the organization,
+Self-hosted runners read and write, and on repos, Actions read and Metadata read. To turn
+the option off, delete `~/.minitart/org.json` and `~/.minitart/app.json`.
 
 Do not install with Homebrew: the tap is upstream's, which does not have the option.
 
@@ -25,6 +33,28 @@ Do not install with Homebrew: the tap is upstream's, which does not have the opt
 - Workflows can say `runs-on: macos`.
 - An idle repo is read once a minute, so its job can wait that long for a VM. A repo with an
   unfinished run is read every round.
+- Before it starts a VM, and again before it registers the runner, minitart asks GitHub
+  whether the group still allows the repo. Anything but a yes starts nothing.
+
+## The rate limit
+
+The App's limit is shared with everything else that uses it. **Set "Ask GitHub every" to 15
+seconds** in the dashboard's settings (`pollSeconds`; the default is 5). It sets how often a
+repo with an unfinished run is read; idle repos stay at once a minute.
+
+Requests per hour, simulated for 27 repos with no answer free (an unchanged answer, a 304,
+is not counted by GitHub, so real use is lower). The list of repos is not counted here.
+
+| repos with an unfinished run | every 5 s | every 15 s |
+| ---------------------------- | --------- | ---------- |
+| 0                            | 2,490     | 2,490      |
+| 1                            | 7,440     | 4,080      |
+| 2                            | 12,390    | 5,670      |
+| 3                            | 17,340    | 7,260      |
+
+A limit of 5,450 an hour is therefore not protected by this setting alone when two or more
+repos are busy for long and most answers have changed. minitart waits when GitHub says the
+limit is reached.
 
 ## What changes for security
 

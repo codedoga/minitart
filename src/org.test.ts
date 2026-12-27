@@ -1,17 +1,19 @@
 // The "all repositories" option (ORG-RUNNERS.md): the organization's runners, for every private
 // repo its runner group allows. With it off, minitart is as it is without org.ts.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { parseAppCredentials } from './github/app.ts';
 import { GitHubClient as RepoClient, type Fetch } from './github/client.ts';
 import type { Repo } from './github/types.ts';
 import { Home } from './home.ts';
 import { MemoryHistory } from './history.ts';
 import { Manager } from './manager.ts';
-import { connect, GitHubClient } from './org.ts';
+import { GitHubClient } from './org.ts';
 import { defaultSettings } from './settings.ts';
 import { FakeGitHub, FakeTart } from './testing/fakes.ts';
 
@@ -49,6 +51,9 @@ function org(group: Group, repos: Repo[], selected: string[] = [], name = 'Defau
       ),
     }),
     'GET /repos/octo/app/actions/runs/9': () => ({ id: 9 }),
+    ...Object.fromEntries(
+      repos.map((repo) => [`GET /repos/${repo.fullName}`, () => ({ private: repo.private })]),
+    ),
   };
   const fetch: Fetch = async (url, init) => {
     const { pathname, search } = new URL(url);
@@ -67,7 +72,8 @@ function org(group: Group, repos: Repo[], selected: string[] = [], name = 'Defau
     now: () => now,
   });
   const names = async () => (await client.repos()).map((repo) => repo.fullName);
-  return { client, calls, warnings, names, runs, old, advance: (ms: number) => (now += ms) };
+  const advance = (ms: number) => (now += ms);
+  return { client, calls, warnings, names, runs, old, advance, now: () => now };
 }
 
 const repos: Repo[] = [
@@ -178,22 +184,22 @@ function scratch(t: { after: (fn: () => void) => void }) {
   return dir;
 }
 
-test('connect keeps an App the owner has, and turns the option on', async (t) => {
+test('the documented setup keeps an App the owner has, for the owner only', (t) => {
   const dir = scratch(t);
   const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const keyFile = join(dir, 'key.pem');
   writeFileSync(keyFile, privateKey.export({ type: 'pkcs1', format: 'pem' }));
-  const home = new Home(join(dir, 'home'));
-  const said = await connect(home, 42, keyFile, 'Default', async (url) => {
-    const { pathname } = new URL(url);
-    if (pathname === '/app') {
-      return Response.json({ slug: 'made-up', html_url: 'https://github.com/apps/made-up' });
-    }
-    return Response.json(pathname === '/app/installations' ? [] : {});
-  });
-  assert.match(said, /made-up.*0 private repos/);
-  assert.doesNotMatch(said, /PRIVATE KEY/);
+  const doc = readFileSync(new URL('../ORG-RUNNERS.md', import.meta.url), 'utf8');
+  const script = /```bash\n(APP_ID=[\s\S]*?)```/.exec(doc)?.[1] ?? '';
+  const said = execFileSync(
+    'bash',
+    ['-ec', script.replace('<id>', '42').replace('<slug>', 'made-up').replace('<file>', keyFile)],
+    { env: { ...process.env, HOME: dir }, encoding: 'utf8' },
+  );
+  assert.equal(said, '');
+  const home = new Home(join(dir, '.minitart'));
   assert.equal(statSync(home.path('app.json')).mode & 0o777, 0o600);
+  assert.equal(parseAppCredentials(home.readJson('app.json'))?.appId, 42);
   assert.deepEqual(home.readJson('org.json'), { runnerGroup: 'Default' });
 });
 
@@ -274,4 +280,97 @@ test('with the option on, no repo is turned on by hand, and a runner may take an
     ],
   );
   await manager.stop();
+});
+
+/** The real manager and organization client, one selected repo with a run already going. */
+async function selectedRepo() {
+  const selected = ['octo/app'];
+  const some: Group = { visibility: 'selected', allows_public_repositories: false };
+  const github = org(some, repos, selected);
+  github.runs.push({ id: 9, status: 'in_progress' });
+  // Nothing waits for this Mac yet: the run's jobs are queued later.
+  let queued = false;
+  const client = github.client;
+  const jobs = client.jobs.bind(client);
+  client.jobs = async (repo, run) => (queued ? (await jobs(repo, run)).slice(0, 1) : []);
+  const tart = new FakeTart();
+  tart.addImage('minitart-base-macos');
+  const manager = new Manager({
+    github: () => client,
+    tart,
+    network: 'softnet',
+    settings: defaultSettings({ cpus: 15, memoryBytes: 64 * 1024 ** 3 }),
+    saveSettings: () => {},
+    history: new MemoryHistory(),
+    sleep: () => new Promise((resolve) => setImmediate(resolve)),
+    now: github.now,
+  });
+  const settle = async () => {
+    for (let i = 0; i < 50; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+  const round = async () => {
+    await manager.tick();
+    await settle();
+  };
+  await round();
+  return {
+    selected,
+    tart,
+    manager,
+    round,
+    settle,
+    queue: () => {
+      queued = true;
+      github.advance(5000);
+    },
+    posts: () => github.calls.filter((call) => call.method === 'POST').length,
+  };
+}
+
+test('a repo taken out of the runner group gets no VM, though the list is not due', async () => {
+  const { selected, queue, round, tart, posts, manager } = await selectedRepo();
+  selected.length = 0;
+  queue();
+  await round();
+  assert.deepEqual([...tart.vms.keys()], ['minitart-base-macos']);
+  assert.equal(tart.networks.length, 0);
+  assert.equal(posts(), 0);
+  await round();
+  assert.deepEqual(manager.snapshot().repos, [], 'and the list is read again at once');
+  await manager.stop();
+});
+
+test('a repo taken out of the runner group while its VM boots gets no runner', async () => {
+  const { selected, queue, round, settle, tart, posts, manager } = await selectedRepo();
+  tart.agentDown = true;
+  queue();
+  await round();
+  assert.equal(tart.vms.size, 2, 'booting');
+  selected.length = 0;
+  tart.agentDown = false;
+  await settle();
+  assert.equal(posts(), 0);
+  assert.deepEqual([...tart.vms.keys()], ['minitart-base-macos']);
+  await manager.stop();
+});
+
+test('a repo still in the runner group gets its VM and runner', async () => {
+  const { queue, round, tart, posts, manager } = await selectedRepo();
+  queue();
+  await round();
+  assert.equal(tart.runners().length, 1);
+  assert.equal(posts(), 1);
+  await manager.stop();
+});
+
+test('eligibility is asked of GitHub now, and only a clear yes is one', async () => {
+  const some: Group = { visibility: 'selected', allows_public_repositories: false };
+  const open: Group = { ...all, allows_public_repositories: true };
+  assert.equal(await org(some, repos, ['octo/app']).client.eligible('octo/app'), true);
+  assert.equal(await org(some, repos).client.eligible('octo/app'), false);
+  // Made public since the list was read, gone from the App, or the group opened up.
+  assert.equal(await org(all, repos).client.eligible('octo/public'), false);
+  assert.equal(await org(all, repos).client.eligible('octo/gone'), false);
+  assert.equal(await org(open, repos).client.eligible('octo/app'), false);
+  await assert.rejects(org(all, repos).client.registerRunner('octo/public', 'x', []), /not allow/);
 });

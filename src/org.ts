@@ -3,9 +3,6 @@
 // ~/.minitart/org.json exists, and then every method here is upstream's. Kept apart from
 // github/client.ts, which it extends, so that upstream's changes merge in without touching it.
 
-import { fileURLToPath } from 'node:url';
-import { parseArgs } from 'node:util';
-import { AppAuth, appFromKeyFile } from './github/app.ts';
 import {
   expectOk,
   GitHubClient as RepoClient,
@@ -35,6 +32,10 @@ interface RunnerGroup {
 }
 
 const ownerOf = (repo: string) => repo.slice(0, repo.indexOf('/'));
+
+/** GitHub saying no. A rate limit is a 403 too, but says when to come back. */
+const refused = (error: unknown): error is GitHubError =>
+  error instanceof GitHubError && [403, 404].includes(error.status) && error.retryAt === null;
 
 /** The runner group the option names, or null when the option is off. */
 function savedGroup(): string | null {
@@ -95,24 +96,27 @@ export class GitHubClient extends RepoClient {
           served.push(...repos);
           continue;
         }
-        const listed = await this.#list<{ full_name: string }>(
-          any,
-          `/orgs/${owner}/actions/runner-groups/${group.id}/repositories`,
-          'repositories',
-        );
-        const selected = new Set(listed.map((repo) => repo.full_name));
+        const selected = await this.#selected(any, group);
         served.push(...repos.filter((repo) => selected.has(repo.fullName)));
       } catch (error) {
         // One organization that refuses does not hide the others. A rate limit passes.
-        const refused =
-          error instanceof GitHubError &&
-          [403, 404].includes(error.status) &&
-          error.retryAt === null;
-        if (!refused) throw error;
+        if (!refused(error)) throw error;
         this.#warn(`${owner} is not served: ${error.message}`);
       }
     }
     return served;
+  }
+
+  /** Asked now, not from the list of repos: that may have changed since. */
+  async eligible(repo: string): Promise<boolean> {
+    if (this.#group === null) return true;
+    try {
+      await this.#allowingGroup(repo);
+      return true;
+    } catch (error) {
+      if (!refused(error)) throw error;
+      return false;
+    }
   }
 
   /**
@@ -165,7 +169,7 @@ export class GitHubClient extends RepoClient {
 
   override async registerRunner(repo: string, name: string, labels: string[]) {
     if (this.#group === null) return super.registerRunner(repo, name, labels);
-    const { id } = await this.#findGroup(repo);
+    const { id } = await this.#allowingGroup(repo);
     const response = await this.#request(
       repo,
       `/orgs/${ownerOf(repo)}/actions/runners/generate-jitconfig`,
@@ -195,6 +199,29 @@ export class GitHubClient extends RepoClient {
     return parseDeprecation(
       await this.#get(repo, `/orgs/${ownerOf(repo)}/actions/runners/deprecations/${version}`),
     );
+  }
+
+  /** The runner group, if it lets the private repo `repo` use its runners now; else throws. */
+  async #allowingGroup(repo: string): Promise<RunnerGroup> {
+    const group = await this.#findGroup(repo);
+    const now = (await this.#get(repo, `/repos/${repo}`)) as { private?: unknown };
+    if (
+      now.private !== true ||
+      (group.visibility === 'selected' && !(await this.#selected(repo, group)).has(repo))
+    ) {
+      throw new GitHubError(403, `runner group "${group.name}" does not allow ${repo}`);
+    }
+    return group;
+  }
+
+  /** The repos a group with `selected` visibility names. */
+  async #selected(repo: string, group: RunnerGroup): Promise<Set<string>> {
+    const listed = await this.#list<{ full_name: string }>(
+      repo,
+      `/orgs/${ownerOf(repo)}/actions/runner-groups/${group.id}/repositories`,
+      'repositories',
+    );
+    return new Set(listed.map((one) => one.full_name));
   }
 
   /** The runner group in the organization `repo` is in; GitHub's names ignore case. */
@@ -249,56 +276,4 @@ export class GitHubClient extends RepoClient {
     if (etag) headers['if-none-match'] = etag;
     return this.#fetch(`${API}${path}`, { ...init, headers });
   }
-}
-
-/**
- * `node src/org.ts connect`: keeps an App the owner already has, once GitHub has taken its
- * key, and turns the option on. Resolves with what to tell the owner.
- */
-export async function connect(
-  home: Home,
-  appId: number,
-  keyFile: string,
-  runnerGroup: string,
-  fetchImpl: Fetch = fetch,
-): Promise<string> {
-  const app = await appFromKeyFile(appId, keyFile, fetchImpl);
-  const warnings: string[] = [];
-  const warn = (text: string) => warnings.push(text);
-  const client = new GitHubClient(new AppAuth(app, fetchImpl), fetchImpl, {
-    group: runnerGroup,
-    warn,
-  });
-  const repos = await client.repos();
-  home.writeJson('app.json', app);
-  home.writeJson(FILE, { runnerGroup });
-  return [
-    ...warnings,
-    `Connected to ${app.slug}: runner group "${runnerGroup}" lets ${repos.length} private repos use this Mac.`,
-    'Restart minitart if it is running.',
-  ].join('\n');
-}
-
-async function command(args: string[]): Promise<void> {
-  const { values, positionals } = parseArgs({
-    args,
-    allowPositionals: true,
-    options: {
-      'app-id': { type: 'string' },
-      key: { type: 'string' },
-      'runner-group': { type: 'string', default: 'Default' },
-    },
-  });
-  const appId = Number(values['app-id']);
-  if (positionals.join() !== 'connect' || !Number.isSafeInteger(appId) || !values.key) {
-    throw new Error('Usage: node src/org.ts connect --app-id <id> --key <file>');
-  }
-  console.log(await connect(new Home(), appId, values.key, values['runner-group']));
-}
-
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  command(process.argv.slice(2)).catch((error: unknown) => {
-    console.error(`minitart: ${error instanceof Error ? error.message : String(error)}`);
-    process.exitCode = 1;
-  });
 }

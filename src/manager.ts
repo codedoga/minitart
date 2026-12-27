@@ -190,7 +190,7 @@ export interface RepoView {
   private: boolean;
   /** `watching`; `off` until the owner turns it on; `public` when public repos are skipped. */
   state: 'watching' | 'off' | 'public';
-  /** GitHub alone says whether it is served: there is nothing to turn on or off (D38). */
+  /** GitHub alone says whether it is served: there is nothing to turn on or off. */
   fixed?: boolean;
   error: string | null;
 }
@@ -803,6 +803,20 @@ export class Manager {
           this.#shortFor = memory.pressure ? null : launch.pool;
           break;
         }
+        // The list of repos can be a minute old. Anything but a yes starts nothing.
+        if (github.eligible) {
+          try {
+            if (!(await github.eligible(launch.repo))) {
+              this.#say('info', `${launch.repo}: no longer served; no VM is started`);
+              this.#reposAt = -Infinity;
+              continue;
+            }
+          } catch (error) {
+            this.#githubFailed(error);
+            continue;
+          }
+          if (this.#stopping || this.#draining) break;
+        }
         leftMb -= needMb;
         this.#launch(github, launch.repo, launch.pool);
       }
@@ -1108,7 +1122,7 @@ export class Manager {
       : 'off';
   }
 
-  /** Whether a runner started for one repo can be given the other's job: org.ts's runners (D38). */
+  /** Whether a runner started for one repo can be given the other's job: org.ts's runners. */
   #shareRunners(a: string, b: string): boolean {
     const owner = (name: string) => name.slice(0, name.indexOf('/'));
     return owner(a) === owner(b) && this.#repos.some((repo) => repo.served && repo.fullName === b);
