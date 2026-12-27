@@ -1,6 +1,7 @@
 // The git half of the fork's daily sync (.github/workflows/sync-upstream.yml, FORK.md).
 //
 //   plan <releases.json> <upstream>   what to merge: base, tag, target and tree, or nothing
+//   aged <runs.json>                  fails unless that commit has been public long enough
 //   merge <upstream> <base> <tag> <target> <tree>   that merge again, refused if the tree differs
 //
 // Neither runs anything from upstream, and neither pushes.
@@ -30,6 +31,15 @@ export function pickRelease(releases, now) {
     )
     .map((release) => release.tag_name);
   return tags.sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))[0] ?? null;
+}
+
+/**
+ * Whether GitHub saw the commit pushed to upstream's main that long ago: `runs` are the workflow
+ * runs of those pushes. A release keeps its date when its tag is moved, and a commit's own date
+ * is whatever its author wrote; a run's date is GitHub's.
+ */
+export function oldEnough(runs, now) {
+  return runs.workflow_runs.some((run) => now - Date.parse(run.created_at) >= MIN_AGE_MS);
 }
 
 /** Merges `target` into HEAD, always with a merge commit, and returns the tree. */
@@ -85,12 +95,16 @@ function main([command, ...args]) {
     const planned = plan({ cwd, releases, upstream: args[1] });
     // As GITHUB_OUTPUT takes it. No lines: nothing to merge.
     for (const [key, value] of Object.entries(planned ?? {})) console.log(`${key}=${value}`);
+  } else if (command === 'aged' && args.length === 1) {
+    if (!oldEnough(JSON.parse(readFileSync(args[0], 'utf8')), Date.now())) {
+      throw new Error('The release is not of a commit on upstream main for three days: not taken');
+    }
   } else if (command === 'merge' && args.length === 5) {
     const [upstream, base, tag, target, tree] = args;
     merge({ cwd, upstream, base, tag, target, tree });
   } else {
     throw new Error(
-      'Usage: plan <releases.json> <upstream> | merge <upstream> <base> <tag> <target> <tree>',
+      'Usage: plan <releases.json> <upstream> | aged <runs.json> | merge <upstream> <base> <tag> <target> <tree>',
     );
   }
 }

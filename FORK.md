@@ -4,8 +4,8 @@ The fork is a thin patch on [zurfyx/minitart](https://github.com/zurfyx/minitart
 it current, and neither is on until you set it up.
 
 - **On GitHub**, `.github/workflows/sync-upstream.yml` runs daily. It merges the newest upstream
-  `v*` release that is at least three days old into `main`, after `pnpm typecheck` and `pnpm test`
-  pass on the merge. A conflict or a failing test pushes nothing and opens one issue.
+  `v*` release that is at least three days old, of a commit that has been on upstream's `main` as
+  long, into `main`, after `pnpm typecheck` and `pnpm test` pass on the merge. A conflict or a failing test pushes nothing and opens one issue.
 - **On the Mac**, `scripts/mac-update.mjs` runs nightly from a checkout kept only for running
   minitart. Behind `origin/main`, it runs `minitart upgrade`; if that fails, it resumes minitart
   and shows a notification. It also warns when the last sync is 14 days old or more.
@@ -14,7 +14,7 @@ it current, and neither is on until you set it up.
 
 In this order: `release.yml` runs on every push to `main`, so it is off before anything pushes.
 
-1. Merge the fork's open pull requests, while Actions has not been enabled yet.
+1. Merge the pull request that adds the sync, while Actions has not been enabled yet.
 2. On github.com, open the fork's **Actions** tab and enable workflows.
 3. Turn off upstream's publishing and PR workflows, and turn on Issues:
 
@@ -84,6 +84,7 @@ Tart, Softnet and anything that needs `sudo` are still upgraded by hand.
 The Mac stays on the last good version. Merge the release the run names, and open a pull request:
 
 ```bash
+git fetch origin
 git fetch https://github.com/zurfyx/minitart.git refs/tags/<tag>
 git switch -c sync/<tag> origin/main
 git merge --no-ff -m "Sync upstream <tag>" FETCH_HEAD

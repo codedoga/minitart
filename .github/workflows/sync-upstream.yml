@@ -50,6 +50,14 @@ jobs:
         run: |
           node scripts/sync-upstream.mjs plan "$RUNNER_TEMP/releases.json" "$UPSTREAM" > "$RUNNER_TEMP/plan"
           tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/plan"
+      # A tag can be moved after its release: the commit itself must be three days old.
+      - if: steps.plan.outputs.target != ''
+        run: |
+          gh api "repos/zurfyx/minitart/actions/runs?head_sha=$TARGET&event=push&branch=main" > "$RUNNER_TEMP/runs.json"
+          node scripts/sync-upstream.mjs aged "$RUNNER_TEMP/runs.json"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ steps.plan.outputs.target }}
 
   test:
     name: test

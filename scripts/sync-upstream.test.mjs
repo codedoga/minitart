@@ -6,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test } from 'node:test';
-import { merge, pickRelease, plan } from './sync-upstream.mjs';
+import { merge, oldEnough, pickRelease, plan } from './sync-upstream.mjs';
 
 const NOW = Date.parse('2026-06-10T00:00:00Z');
 const release = (tag, date, more = {}) => ({ tag_name: tag, published_at: date, ...more });
@@ -84,6 +84,14 @@ test('the newest v* release at least three days old is taken', () => {
   );
   assert.equal(picked, 'v0.1.9');
   assert.equal(pickRelease([release('v1.0.0', '2026-06-09T00:00:00Z')], NOW), null);
+});
+
+test('a commit is taken only once GitHub saw it on main three days ago', () => {
+  const runs = (...dates) => ({ workflow_runs: dates.map((created_at) => ({ created_at })) });
+  assert.equal(oldEnough(runs('2026-06-09T00:00:00Z', '2026-06-07T00:00:00Z'), NOW), true);
+  // A tag moved onto a new commit: its release is old, the commit is not.
+  assert.equal(oldEnough(runs('2026-06-09T00:00:00Z'), NOW), false);
+  assert.equal(oldEnough(runs(), NOW), false);
 });
 
 test('a clean release is pushed to main as a real merge, and only once', () => {
