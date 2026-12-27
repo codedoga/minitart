@@ -13,9 +13,10 @@ import {
 import { GitHubError, type Job, type Repo } from './github/types.ts';
 import { Home } from './home.ts';
 import { parseDeprecation } from './runner-deadline.ts';
-import { LABELS } from './schedule.ts';
 
 const API = 'https://api.github.com';
+/** All the organization's runners carry: never `self-hosted`, which its Linux jobs ask for. */
+const LABEL = 'macos';
 /** Where the option is kept, beside app.json. */
 const FILE = 'org.json';
 /** A repo with no unfinished run is read this often: the App's rate limit is shared. */
@@ -151,31 +152,33 @@ export class GitHubClient extends RepoClient {
   }
 
   /**
-   * A job that asks for `macos`, and nothing a macOS runner lacks, asks for this Mac: it is
-   * given minitart's own label, which is what routes it (D08).
+   * The runner carries `macos` alone, so only a job that asks for that and nothing else is
+   * this Mac's: it is given minitart's own label, which is what routes it (D08). minitart's
+   * labels are taken off every other job: no VM would ever be given it.
    */
   override async jobs(repo: string, runId: number): Promise<Job[]> {
     const jobs = await super.jobs(repo, runId);
     if (this.#group === null) return jobs;
     return jobs.map((job) => {
-      const labels = job.labels.map((label) => label.toLowerCase());
-      return labels.includes('macos') &&
-        !labels.includes('minitart-macos') &&
-        labels.every((label) => LABELS.macos.includes(label))
-        ? { ...job, labels: [...job.labels, 'minitart-macos'] }
-        : job;
+      const takes =
+        job.labels.length > 0 && job.labels.every((label) => label.toLowerCase() === LABEL);
+      const labels = takes
+        ? [...job.labels, 'minitart-macos']
+        : job.labels.filter((label) => !/^minitart-(macos|linux)$/i.test(label));
+      return { ...job, labels };
     });
   }
 
   override async registerRunner(repo: string, name: string, labels: string[]) {
     if (this.#group === null) return super.registerRunner(repo, name, labels);
+    if (labels.includes('minitart-linux')) throw new Error(`${FILE}: no Linux runners`);
     const { id } = await this.#allowingGroup(repo);
     const response = await this.#request(
       repo,
       `/orgs/${ownerOf(repo)}/actions/runners/generate-jitconfig`,
       {
         method: 'POST',
-        body: JSON.stringify({ name, runner_group_id: id, labels, work_folder: '_work' }),
+        body: JSON.stringify({ name, runner_group_id: id, labels: [LABEL], work_folder: '_work' }),
       },
     );
     const body = (await (await expectOk(response, 'Registering a runner')).json()) as {
