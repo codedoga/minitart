@@ -1,0 +1,136 @@
+name: Sync upstream
+
+# The fork's daily merge of zurfyx/minitart (FORK.md). The newest upstream release at least
+# three days old is merged, tested, and pushed to main. A conflict or a failing test pushes
+# nothing and opens an issue.
+#
+#   plan    merges, to say what would be pushed; runs nothing from upstream
+#   test    the same merge, installed and tested; holds no key and cannot write
+#   push    the same merge again, checked against the planned tree; runs nothing from upstream
+#   report  one issue for what failed
+#
+# The push uses a write deploy key: GITHUB_TOKEN may not push a change to a workflow file.
+
+on:
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/zurfyx/minitart.git
+
+jobs:
+  plan:
+    name: plan
+    if: github.ref == 'refs/heads/main' && github.repository != 'zurfyx/minitart'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      base: ${{ steps.plan.outputs.base }}
+      tag: ${{ steps.plan.outputs.tag }}
+      target: ${{ steps.plan.outputs.target }}
+      tree: ${{ steps.plan.outputs.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: gh api 'repos/zurfyx/minitart/releases?per_page=100' > "$RUNNER_TEMP/releases.json"
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - id: plan
+        run: |
+          node scripts/sync-upstream.mjs plan "$RUNNER_TEMP/releases.json" "$UPSTREAM" > "$RUNNER_TEMP/plan"
+          tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/plan"
+
+  test:
+    name: test
+    needs: plan
+    if: needs.plan.outputs.target != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: node scripts/sync-upstream.mjs merge "$UPSTREAM" "$BASE" "$TAG" "$TARGET" "$TREE"
+        env:
+          BASE: ${{ needs.plan.outputs.base }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          TARGET: ${{ needs.plan.outputs.target }}
+          TREE: ${{ needs.plan.outputs.tree }}
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+
+  push:
+    name: push
+    needs: [plan, test]
+    runs-on: ubuntu-latest
+    # Holds SYNC_DEPLOY_KEY, and is limited to main in the repository's settings.
+    environment: sync
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: node scripts/sync-upstream.mjs merge "$UPSTREAM" "$BASE" "$TAG" "$TARGET" "$TREE"
+        env:
+          BASE: ${{ needs.plan.outputs.base }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          TARGET: ${{ needs.plan.outputs.target }}
+          TREE: ${{ needs.plan.outputs.tree }}
+      # A plain push: main that moved meanwhile refuses it, and tomorrow's run starts over.
+      - run: |
+          umask 077
+          printf '%s\n' "$SYNC_DEPLOY_KEY" > "$RUNNER_TEMP/key"
+          # GitHub's host key, as https://api.github.com/meta gives it.
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$RUNNER_TEMP/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts -o StrictHostKeyChecking=yes"
+          git push "git@github.com:$GITHUB_REPOSITORY.git" HEAD:main
+        env:
+          SYNC_DEPLOY_KEY: ${{ secrets.SYNC_DEPLOY_KEY }}
+
+  report:
+    name: report
+    needs: [plan, test, push]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write # one issue for a sync that failed
+    steps:
+      - run: |
+          title='Upstream sync failed'
+          body="Nothing was pushed, and the Mac stays on the last good version. Merge upstream $TAG by hand (FORK.md): $RUN"
+          number=$(gh issue list --state open --json number,title --jq "map(select(.title == \"$title\"))[0].number // empty")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Without it, gh in a fork may take upstream for the repository.
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag || 'the newest release' }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
