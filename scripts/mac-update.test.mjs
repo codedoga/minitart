@@ -12,7 +12,6 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { createServer } from 'node:http';
@@ -120,7 +119,9 @@ function mac(name, port, { behind = true, diverged = false, service = true, sync
     );
     chmodSync(join(bin, program), 0o755);
   }
-  symlinkSync(realGit, join(bin, 'git'));
+  // Run by its own path, not linked to: a git reached through a link looks for its parts beside it.
+  writeFileSync(join(bin, 'git'), `#!/bin/sh\nexec "${realGit}" "$@"\n`);
+  chmodSync(join(bin, 'git'), 0o755);
   const home = join(dir, 'home');
   if (service) {
     mkdirSync(join(home, 'Library', 'LaunchAgents'), { recursive: true });
