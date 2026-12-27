@@ -533,6 +533,12 @@ test('labels that cannot be used serve nothing and register nothing', async () =
     [''],
     [],
     ['macos', 7],
+    ['macos', '\u0000'],
+    ['mac\u0000os'],
+    ['macos', 'sand\u001b'],
+    ['macos', '\u007f'],
+    ['macos', '\u009f'],
+    Array.from({ length: 101 }, (_, i) => `label-${i}`),
     'macos',
     null,
     {},
@@ -548,6 +554,15 @@ test('labels that cannot be used serve nothing and register nothing', async () =
     );
     assert.ok(!calls.some((call) => call.method === 'POST'), what);
   }
+});
+
+test('100 labels, the most GitHub takes, are all registered', async () => {
+  const labels = ['macos', ...Array.from({ length: 99 }, (_, i) => `label-${i}`)];
+  const { client, calls } = org(all, repos, [], 'Default', labels);
+  assert.ok((await client.repos()).every((repo) => repo.served));
+  await client.registerRunner('octo/app', 'x', [...LABELS.macos]);
+  const posted = calls.find((call) => call.method === 'POST');
+  assert.deepEqual((posted?.body as { labels: string[] }).labels, labels);
 });
 
 test('the labels are read from org.json, `macos` when it names none', async (t) => {

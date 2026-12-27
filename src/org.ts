@@ -55,8 +55,10 @@ function usableLabels(labels: unknown = ['macos']): string[] | null {
     typeof label === 'string' &&
     // A comma or a space around it could make GitHub read another label than was checked.
     /^[^\s,]([^,]*[^\s,])?$/.test(label) &&
+    !/\p{Cc}/u.test(label) &&
     !['self-hosted', 'linux'].includes(label.toLowerCase());
-  return Array.isArray(labels) && labels.length > 0 && labels.every(usable)
+  // GitHub takes at most 100 labels for a runner's config.
+  return Array.isArray(labels) && labels.length > 0 && labels.length <= 100 && labels.every(usable)
     ? (labels as string[])
     : null;
 }
@@ -101,8 +103,8 @@ export class GitHubClient extends RepoClient {
   get #labels(): string[] {
     if (this.#usable) return this.#usable;
     throw new Error(
-      `${FILE}: labels must be a list of one or more names, without commas or spaces at ` +
-        'either end, none of them `self-hosted` or `linux`: nothing is served',
+      `${FILE}: labels must be a list of 1 to 100 names, without control characters, commas ` +
+        'or spaces at either end, none of them `self-hosted` or `linux`: nothing is served',
     );
   }
 

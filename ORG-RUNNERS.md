@@ -69,9 +69,9 @@ The runner carries exactly these, so keep `macos` in the list if workflows say i
 VM only when every label in its `runs-on` is in the list; capitals do not matter. Without
 `labels` the list is `["macos"]`.
 
-`self-hosted` and `linux` are refused, and so is an empty list, anything that is not a list of
-names, and a name with a comma or with a space at either end. minitart then serves and
-registers nothing, and the dashboard says why.
+The list takes 1 to 100 names, GitHub's maximum. `self-hosted` and `linux` are refused, and so is
+anything that is not a list of names, and a name with a control character, with a comma or with a
+space at either end. minitart then serves and registers nothing, and the dashboard says why.
 
 ## The rate limit
 
