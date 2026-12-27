@@ -3,6 +3,7 @@
 // runners. A VM only ever sees the single-use config of its own runner.
 
 import { createSign } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { expectOk, githubHeaders, type Auth, type Fetch } from './client.ts';
 import { GitHubError, type Repo } from './types.ts';
 import { SITE } from '../site.ts';
@@ -183,6 +184,16 @@ export async function appIdentity(
     throw new Error('GitHub gave an address for the App that is not its page');
   }
   return { slug: body.slug, htmlUrl: body.html_url };
+}
+
+/** An App the owner already has, from its id and private key, once GitHub takes them (D38). */
+export async function appFromKeyFile(
+  appId: number,
+  keyFile: string,
+  fetchImpl: Fetch = fetch,
+): Promise<AppCredentials> {
+  const pem = readFileSync(keyFile, 'utf8');
+  return { appId, pem, ...(await appIdentity({ appId, pem }, fetchImpl)) };
 }
 
 /**

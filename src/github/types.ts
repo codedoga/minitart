@@ -5,6 +5,8 @@ export interface Repo {
   /** `owner/name`. */
   fullName: string;
   private: boolean;
+  /** Served without being turned on by hand, by an organization's runner (org.ts, D38). */
+  served?: boolean;
 }
 
 export type JobStatus = 'queued' | 'in_progress' | 'completed' | 'waiting' | 'pending';
