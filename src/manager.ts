@@ -3,7 +3,7 @@
 // only things it keeps on disk are the settings and the list of finished jobs.
 
 import { GitHubError, type GitHub, type Job, type Repo } from './github/types.ts';
-import { LABELS, plan, room, route, type Waiting } from './schedule.ts';
+import { LABELS, plan, room, route, strangeLabel, type Waiting } from './schedule.ts';
 import type { History, MinitartEvent, Today } from './history.ts';
 import type { Memory } from './memory.ts';
 import { deadlineClause, deadlinePassed, SOON_MS, type Deadline } from './runner-deadline.ts';
@@ -210,8 +210,8 @@ export interface Snapshot {
   today: Today;
   repos: RepoView[];
   settings: Settings;
-  /** Which kinds have an image to clone. */
-  images: Record<Pool, boolean>;
+  /** Which kinds have an image to clone, or null until minitart has looked. */
+  images: Record<Pool, boolean> | null;
   log: LogLine[];
   /** GitHub's own reason for the last failed poll, if the last poll failed. */
   githubError: string | null;
@@ -426,6 +426,7 @@ export class Manager {
   #reposAt = 0;
   #images: Record<Pool, boolean> = { linux: false, macos: false };
   #imagesAt = 0;
+  #imagesFound = false;
   #githubError: string | null = null;
   #backoffUntil = 0;
   #tickFailed = false;
@@ -680,8 +681,15 @@ export class Manager {
   /** One round: read the queue, start VMs for it, stop the VMs nothing needs. */
   async tick(): Promise<void> {
     const github = this.#deps.github();
-    if (!github || this.#stopping) return;
+    if (this.#stopping) return;
     const now = this.#now();
+    if (!github) {
+      // The page shows the images before there is an App.
+      const before = this.#imagesAt;
+      await this.#refreshImages(now);
+      if (this.#imagesAt !== before) this.#changed();
+      return;
+    }
     if (now < this.#backoffUntil) {
       // Nothing is being decided, so nothing is being held back for memory either.
       this.#short = null;
@@ -823,6 +831,14 @@ export class Manager {
     return new Set(this.#waiting([...this.#jobs.values()].flat()).map((job) => job.pool));
   }
 
+  /** The jobs that wait for a label no minitart runner has, and nobody runs (schedule.ts). */
+  strangers(): { label: string; name: string; repo: string }[] {
+    return [...this.#jobs.values()].flat().flatMap((job) => {
+      const label = job.status === 'queued' ? strangeLabel(job.labels) : null;
+      return label === null ? [] : [{ label, name: job.name, repo: job.repo }];
+    });
+  }
+
   snapshot(): Snapshot {
     const jobs = [...this.#jobs.values()].flat();
     const limits = this.#limits();
@@ -908,7 +924,7 @@ export class Manager {
         error: this.#repoErrors.get(repo.fullName) ?? null,
       })),
       settings: this.#settings,
-      images: { ...this.#images },
+      images: this.#imagesFound ? { ...this.#images } : null,
       log: [...this.#log],
       githubError: this.#githubError,
       poll: this.#poll,
@@ -1148,6 +1164,7 @@ export class Manager {
         this.#images[pool] = await this.#deps.tart.has(this.#settings[pool].image);
       }
       this.#imagesAt = now;
+      this.#imagesFound = true;
     } catch (error) {
       this.#say('warn', `Could not look for the images: ${message(error)}`);
     }
