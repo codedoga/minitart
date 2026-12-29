@@ -33,10 +33,13 @@ import {
   neverBuilt as recordless,
   parseRunnerRelease,
   recordedTools,
+  startingImage,
   toolSearch,
   TOOLS,
+  UPSTREAM,
   type BuiltImage,
 } from './image.ts';
+import type { Answer } from './registry.ts';
 import { foldersElsewhere, keepFolders, plist, stableNode } from './service.ts';
 import {
   hostAddresses,
@@ -354,6 +357,7 @@ test('image: built in a staging VM, and the old image goes only once the new one
     name: 'minitart-base-linux',
     network: 'softnet' as const,
     runner: parseRunnerRelease(release, 'linux'),
+    published: async () => null,
     print: () => {},
     record: (image: BuiltImage) => built.push(image),
     sleep: async () => {},
@@ -393,6 +397,149 @@ test('image: built in a staging VM, and the old image goes only once the new one
   }
 });
 
+test('image: a tag is asked of the registry on every build, and its size said before a download', async () => {
+  const from = 'ghcr.io/cirruslabs/ubuntu:latest';
+  const [old, newer] = [`sha256:${'a'.repeat(64)}`, `sha256:${'b'.repeat(64)}`];
+  const tart = new FakeTart();
+  const build = async (ref: string, latest: Answer) => {
+    const said: string[] = [];
+    tart.pulled.length = 0;
+    await buildImage({
+      tart,
+      pool: 'linux',
+      from: ref,
+      name: 'minitart-base-linux',
+      network: 'softnet',
+      runner: parseRunnerRelease(release, 'linux'),
+      published: async () => latest,
+      print: () => {},
+      step: (line) => said.push(line),
+      sleep: async () => {},
+    });
+    return said.filter((line) => /ghcr\.io/.test(line));
+  };
+
+  // Nothing here yet, and a registry that does not say how much there is.
+  assert.deepEqual(await build(from, null), [`Downloading ${from}`]);
+  // One only a login can see: Tart has the login, and finds out.
+  tart.digests.set(from, old);
+  assert.deepEqual(await build(from, null), [`Looking for a newer ${from}`]);
+  assert.deepEqual(tart.pulled, [from]);
+
+  // The tag's download is here, and the tag has moved on.
+  tart.digests.set(from, old);
+  assert.deepEqual(await build(from, { digest: newer, bytes: 70_844_000_000 }), [
+    `Downloading ${from}: 71 GB`,
+  ]);
+  assert.deepEqual(tart.pulled, [from], 'the download already here is not taken for the newest');
+
+  // The version here is the newest.
+  tart.digests.set(from, newer);
+  assert.deepEqual(await build(from, { digest: newer, bytes: 2_960_000_000 }), []);
+  assert.deepEqual(tart.pulled, []);
+
+  // One version by its digest never changes, so the registry is not asked for it again.
+  const pinned = `ghcr.io/cirruslabs/ubuntu@${old}`;
+  await build(pinned, null);
+  assert.deepEqual(tart.pulled, [pinned]);
+  assert.deepEqual(await build(pinned, null), []);
+  assert.deepEqual(tart.pulled, []);
+});
+
+test('image: with no registry, a build uses the download already here, and says so', async () => {
+  const from = 'ghcr.io/cirruslabs/ubuntu:latest';
+  const digest = `sha256:${'a'.repeat(64)}`;
+  const tart = new FakeTart();
+  tart.addImage('minitart-base-linux');
+  const said: string[] = [];
+  const options = {
+    tart,
+    pool: 'linux' as const,
+    from,
+    name: 'minitart-base-linux',
+    network: 'softnet' as const,
+    runner: parseRunnerRelease(release, 'linux'),
+    published: async (): Promise<Answer> => 'unreachable',
+    print: () => {},
+    step: (line: string) => said.push(line),
+    sleep: async () => {},
+  };
+  const offline = new Error('tart pull: offline');
+
+  // Nothing to fall back on.
+  tart.failNext('pull', offline);
+  await assert.rejects(buildImage(options), /offline/);
+
+  tart.addImage(from);
+  tart.digests.set(from, digest);
+  tart.failNext('pull', offline);
+  await buildImage(options);
+  assert.ok(
+    said.includes(`No answer from ghcr.io: building from the ${from} already on this Mac`),
+    said.join('\n'),
+  );
+  assert.equal(said.at(-1), 'minitart-base-linux is ready');
+
+  // The registry answered and the download failed: no old image is built as if it were new.
+  tart.failNext('pull', new Error('tart pull: no space left'));
+  const answered = async () => ({ digest: `sha256:${'b'.repeat(64)}`, bytes: 1 });
+  await assert.rejects(buildImage({ ...options, published: answered }), /no space left/);
+  // So with one that says no version: a private image, or a tag that is gone.
+  tart.failNext('pull', new Error('tart pull: not found'));
+  await assert.rejects(buildImage({ ...options, published: async () => null }), /not found/);
+  assert.ok(tart.vms.has('minitart-base-linux'), 'the image jobs use stays');
+});
+
+test('image: one of the owner’s own is used as it is, and one that is gone is said', async () => {
+  const tart = new FakeTart();
+  const options = {
+    tart,
+    pool: 'macos' as const,
+    from: 'my-macos',
+    name: 'minitart-base-macos',
+    network: 'softnet' as const,
+    runner: parseRunnerRelease(release, 'macos'),
+    published: async () => assert.fail('no registry has an image of this Mac'),
+    print: () => {},
+    sleep: async () => {},
+  };
+  await assert.rejects(buildImage(options), /no image named my-macos on this Mac.*--from/);
+  await assert.rejects(
+    buildImage({ ...options, from: `ghcr.io/octo/image:27.2@sha256:${'a'.repeat(64)}` }),
+    /not an image: it is host\/name:tag/,
+  );
+  tart.addImage('my-macos');
+  await buildImage(options);
+  assert.deepEqual(tart.pulled, []);
+  assert.deepEqual([...tart.vms.keys()].sort(), ['minitart-base-macos', 'my-macos']);
+});
+
+test('image: a rebuild starts from the image the last build did, the first from the default', () => {
+  const name = 'minitart-base-macos';
+  const from = 'ghcr.io/cirruslabs/macos-tahoe-xcode:27.2';
+  const start = (images: unknown, asked?: string) =>
+    startingImage(asked, () => images, 'macos', name);
+  assert.equal(start({ macos: { name, from } }), from);
+  assert.equal(start({ macos: { name, from } }, 'my-macos'), 'my-macos');
+  assert.throws(() => start(undefined, '--x'), /--from takes the name of an image/);
+  // A file that cannot be read is not a Mac with no image: the default could lack Xcode.
+  const unreadable = () => JSON.parse('{ no');
+  assert.throws(() => startingImage(undefined, unreadable, 'macos', name), /images\.json.*--from/);
+  assert.equal(startingImage('my-macos', unreadable, 'macos', name), 'my-macos');
+  // Another kind's, another image's, or nothing a build could be given.
+  for (const images of [
+    undefined,
+    null,
+    [],
+    'x',
+    { linux: { name, from } },
+    { macos: { name: 'old', from } },
+    { macos: { name, from: '--from; rm -rf ~' } },
+  ]) {
+    assert.equal(start(images), UPSTREAM.macos, JSON.stringify(images));
+  }
+});
+
 test('image: what the finished image has is looked for and kept with it', async () => {
   const tart = new FakeTart();
   const exec = tart.exec.bind(tart);
@@ -414,6 +561,7 @@ test('image: what the finished image has is looked for and kept with it', async 
     name: 'minitart-base-linux',
     network: 'softnet',
     runner: parseRunnerRelease(release, 'linux'),
+    published: async () => null,
     print: (line) => printed.push(line),
     record: (image) => built.push(image),
     sleep: async () => {},
@@ -431,6 +579,7 @@ test('image: what the finished image has is looked for and kept with it', async 
     name: 'minitart-base-linux',
     network: 'softnet',
     runner: parseRunnerRelease(release, 'linux'),
+    published: async () => null,
     print: (line) => printed.push(line),
     record: (image) => built.push(image),
     sleep: async () => {},
@@ -495,6 +644,7 @@ test('image: what an image was built from reaches the page only as a plain image
     'ghcr.io/cirruslabs/macos-tahoe-xcode:latest',
     'ghcr.io/cirruslabs/ubuntu:latest',
     'my-macos',
+    'My-macOS',
     `ghcr.io/octo/image@sha256:${'a'.repeat(64)}`,
   ]) {
     assert.equal(from(good), good);
@@ -505,7 +655,6 @@ test('image: what an image was built from reaches the page only as a plain image
     'ghcr.io/x; rm -rf ~',
     'ghcr.io/x $(id)',
     '<b>x</b>',
-    'Ghcr.io/x',
     'ghcr.io/x\nminitart',
     `ghcr.io/${'a'.repeat(200)}`,
     7,

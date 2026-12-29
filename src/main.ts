@@ -48,10 +48,11 @@ import {
   latestRunner,
   neverBuilt,
   recordedTools,
-  UPSTREAM,
+  startingImage,
   type BuiltImage,
   type ImageTools,
 } from './image.ts';
+import { published } from './registry.ts';
 import { brewInstalled, Replaced, underBrewService, type Installed } from './replaced.ts';
 import { RunnerStore, runnersRun, sendRunner } from './runner-store.ts';
 import {
@@ -268,11 +269,15 @@ async function buildKind(
   home: Home,
   settings: Settings,
   pool: Pool,
-  options: { from: string; network: Network } & Pick<
+  /** `from`: what `--from` gave. Without it, a rebuild starts where the last build did. */
+  options: { from?: string; network: Network } & Pick<
     Parameters<typeof buildImage>[0],
     'print' | 'step'
   >,
 ): Promise<void> {
+  const name = settings[pool].image;
+  const from = startingImage(options.from, () => home.readJson('images.json'), pool, name);
+  (options.step ?? options.print)(`Starting from ${from}`);
   const runner = await latestRunner(pool);
   // Kept with minitart's events (D30), beside the history a running minitart writes to.
   const keep = (detail: Record<string, unknown>) => {
@@ -288,25 +293,32 @@ async function buildKind(
     await buildImage({
       tart: new TartCli(),
       pool,
-      name: settings[pool].image,
       runner,
+      published,
       ...options,
+      name,
+      from,
       record: (built) => {
-        const all = (home.readJson('images.json') ?? {}) as Record<string, BuiltImage>;
-        home.writeJson('images.json', { ...all, [pool]: built });
+        let all: unknown;
+        try {
+          all = home.readJson('images.json');
+        } catch {
+          // Unreadable: it starts again from this build.
+        }
+        home.writeJson('images.json', { ...(all as Record<string, BuiltImage>), [pool]: built });
       },
     });
   } catch (error) {
     keep({
       pool,
       runner: runner.version,
-      from: options.from,
+      from,
       ok: false,
       error: (error instanceof Error ? error.message : String(error)).slice(0, 200),
     });
     throw error;
   }
-  keep({ pool, runner: runner.version, from: options.from, ok: true });
+  keep({ pool, runner: runner.version, from, ok: true });
 }
 
 /** This Mac, for `minitart start` typed in a terminal (first-start.ts). */
@@ -361,7 +373,6 @@ function fromTerminal(port: number, portAsked: boolean): FirstStartDeps {
       let built = false;
       try {
         await buildKind(home, settings, 'linux', {
-          from: UPSTREAM.linux,
           network: 'softnet',
           print: (line) => progress.detail(line),
           step: (line) => progress.step(line),
@@ -1099,8 +1110,11 @@ async function main(): Promise<number> {
         `minitart: the firewall rule is not installed, so the VM that builds the image can reach what this Mac serves to every network. \`${missing}\` installs it.`,
       );
     }
-    const from = typeof values.from === 'string' ? values.from : UPSTREAM[pool];
-    await buildKind(home, settings, pool, { from, network, print: (line) => console.log(line) });
+    await buildKind(home, settings, pool, {
+      ...(typeof values.from === 'string' ? { from: values.from } : {}),
+      network,
+      print: (line) => console.log(line),
+    });
     return 0;
   }
 

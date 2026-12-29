@@ -1,15 +1,16 @@
 // `minitart image build <kind>`: the image every job VM of that kind is cloned from (D11).
-// It is an upstream image, plus a base script (images/<kind>.sh: the system, and on Linux
+// It is an upstream image, downloaded again when the registry has a newer one, plus a base script (images/<kind>.sh: the system, and on Linux
 // Docker and the common tools), plus what GitHub's jobs need (images/github/<kind>.sh: the
 // runner and gh), built on this Mac by scripts anyone can read.
 
 import { readFileSync } from 'node:fs';
 import type { Fetch } from './github/client.ts';
 import { guestShell } from './manager.ts';
+import { parseRef, type Answer } from './registry.ts';
 import type { Pool } from './settings.ts';
 import type { Network, Tart } from './tart.ts';
 
-/** Where an image starts from when `--from` is not given. */
+/** Where a kind's first image starts from when `--from` is not given. */
 export const UPSTREAM: Record<Pool, string> = {
   linux: 'ghcr.io/cirruslabs/ubuntu:latest',
   macos: 'ghcr.io/cirruslabs/macos-tahoe-base:latest',
@@ -60,6 +61,8 @@ export interface BuildOptions {
   name: string;
   network: Network;
   runner: RunnerRelease;
+  /** What the registry has of an image now (registry.ts). */
+  published: (ref: string) => Promise<Answer>;
   print: (line: string) => void;
   /** Says which part of the build has begun; `print` when not given. */
   step?: (line: string) => void;
@@ -160,7 +163,11 @@ export interface ImageTools {
 }
 
 /** An image reference as `--from` takes it, and nothing a page or a shell could read as more. */
-const IMAGE_REF = /^[a-z0-9][a-z0-9._/:@-]*$/;
+export function isImageRef(value: unknown): value is string {
+  return (
+    typeof value === 'string' && value.length <= 200 && /^[a-z0-9][a-z0-9._/:@-]*$/i.test(value)
+  );
+}
 
 /**
  * What an images.json record says of the image `name`: nothing when it is another image's.
@@ -183,12 +190,91 @@ export function recordedTools(record: unknown, name: string): ImageTools {
     new Set(tools).size === tools.length;
   return {
     list: listed ? [...(tools as string[])] : null,
-    from: typeof from === 'string' && from.length <= 200 && IMAGE_REF.test(from) ? from : null,
+    from: isImageRef(from) ? from : null,
   };
+}
+
+/**
+ * The image a build starts from: `asked`, what `--from` gave; else the one this image was last
+ * built from (`images` reads images.json), so a rebuild keeps what the owner chose; else, on
+ * the first build, the kind's default.
+ */
+export function startingImage(
+  asked: string | undefined,
+  images: () => unknown,
+  pool: Pool,
+  name: string,
+): string {
+  if (asked !== undefined) {
+    if (isImageRef(asked)) return asked;
+    throw new Error(
+      `--from takes the name of an image, such as ${UPSTREAM[pool]}, or one of \`tart list\``,
+    );
+  }
+  let recorded: unknown;
+  try {
+    recorded = images();
+  } catch {
+    // Not the default: it could leave out what the owner chose, such as Xcode.
+    throw new Error(
+      `images.json cannot be read, so what the ${pool} image was built from is not known. Say it: minitart image build ${pool} --from ${UPSTREAM[pool]}, or the image you chose`,
+    );
+  }
+  const record =
+    typeof recorded === 'object' && recorded !== null
+      ? (recorded as Record<string, unknown>)[pool]
+      : null;
+  return recordedTools(record, name).from ?? UPSTREAM[pool];
 }
 
 /** Upstream Linux images have a 20 GB disk, which one Docker build fills. */
 const LINUX_DISK_GB = 50;
+
+function gigabytes(bytes: number): string {
+  const value = bytes / 1e9;
+  return `${value < 10 ? Math.max(value, 0.1).toFixed(1) : Math.round(value)} GB`;
+}
+
+/**
+ * Puts the image a build starts from on this Mac. The registry is asked what a tag stands for
+ * every time, since that changes, and Tart downloads it when this Mac has another version. With
+ * no answer from the registry, the version already here is used, and the build says so.
+ */
+async function fetchImage(
+  options: BuildOptions,
+  existing: ReadonlySet<string>,
+  step: (line: string) => void,
+): Promise<void> {
+  const { tart, from, print } = options;
+  const image = parseRef(from);
+  if (image === null) {
+    if (existing.has(from)) return;
+    if (from.includes('/')) {
+      throw new Error(`${from} is not an image: it is host/name:tag, or host/name@sha256:…`);
+    }
+    throw new Error(
+      `There is no image named ${from} on this Mac. Name one of \`tart list\`, or a registry's: minitart image build ${options.pool} --from ${UPSTREAM[options.pool]}`,
+    );
+  }
+  if (image.digest !== null && existing.has(from)) return;
+  const here = await tart.digest(from);
+  const latest = await options.published(from);
+  if (latest === null || latest === 'unreachable') {
+    // Tart asks again, with the owner's login if there is one.
+    step(here === null ? `Downloading ${from}` : `Looking for a newer ${from}`);
+  } else if (latest.digest === here) {
+    return;
+  } else {
+    step(`Downloading ${from}: ${gigabytes(latest.bytes)}`);
+  }
+  try {
+    await tart.pull(from, print);
+  } catch (error) {
+    // A registry that answered and a download that failed is not a reason to build an old image.
+    if (here === null || latest !== 'unreachable') throw error;
+    step(`No answer from ${image.host}: building from the ${from} already on this Mac`);
+  }
+}
 
 export async function buildImage(options: BuildOptions): Promise<void> {
   const { tart, pool, from, name, network, runner, print } = options;
@@ -203,10 +289,7 @@ export async function buildImage(options: BuildOptions): Promise<void> {
     await tart.stop(staging).catch(() => {});
     await tart.remove(staging);
   }
-  if (!existing.has(from)) {
-    step(`Pulling ${from}`);
-    await tart.pull(from, print);
-  }
+  await fetchImage(options, existing, step);
   await tart.clone(from, staging);
   // Set by the search inside the try, when it ran.
   let tools: string[] | undefined;
