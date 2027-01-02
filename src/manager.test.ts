@@ -116,6 +116,22 @@ test('a queued job gets a VM, and the VM is deleted when the job ends', async ()
   assert.ok(manager.vmLog(name)?.some((line) => line.includes('Running job: test')));
 });
 
+test('the images are looked for before there is an App, and not told as missing until then', async () => {
+  const tart = new FakeTart();
+  tart.addImage('minitart-base-linux');
+  const manager = new Manager({
+    github: () => null,
+    tart,
+    network: 'softnet',
+    settings: defaultSettings(machine),
+    saveSettings: () => {},
+    history: new MemoryHistory(),
+  });
+  assert.equal(manager.snapshot().images, null);
+  await manager.tick();
+  assert.deepEqual(manager.snapshot().images, { linux: true, macos: false });
+});
+
 test('the page is sent the last hour of jobs and today’s figures, not the whole history', async () => {
   const { manager, history } = setup();
   const now = Date.parse('2026-11-18T10:00:00Z');
@@ -648,6 +664,20 @@ test('a kind with no image starts nothing and says why', async () => {
   // Health is told that a macOS image is needed now.
   assert.deepEqual([...manager.queuedPools()], ['macos']);
   assert.match(notes[1] ?? '', /No minitart runner has all of/);
+});
+
+test('a job that waits for a label like minitart’s that is none is told of, once it is queued', async () => {
+  const { github, manager, settle } = setup();
+  github.queue('octo/app', ['minitart-macos-ios26']);
+  github.queue('octo/app', ['ubuntu-latest']);
+  await manager.tick();
+  await settle();
+  assert.deepEqual(
+    manager.strangers().map(({ label, repo }) => [label, repo]),
+    [['minitart-macos-ios26', 'octo/app']],
+  );
+  // It is no job of minitart's: it is not in the queue, and no VM starts.
+  assert.deepEqual(manager.snapshot().queued, []);
 });
 
 test('start removes job VMs left by an earlier run, and only those', async () => {

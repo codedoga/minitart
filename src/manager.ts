@@ -3,12 +3,12 @@
 // only things it keeps on disk are the settings and the list of finished jobs.
 
 import { GitHubError, type GitHub, type Job, type Repo } from './github/types.ts';
-import { LABELS, plan, room, route, type Waiting } from './schedule.ts';
+import { LABELS, plan, room, route, strangeLabel, type Waiting } from './schedule.ts';
 import type { History, MinitartEvent, Today } from './history.ts';
 import type { Memory } from './memory.ts';
 import { deadlineClause, deadlinePassed, SOON_MS, type Deadline } from './runner-deadline.ts';
 import { QUEUE_FIELDS, type MinuteQueue } from './samples.ts';
-import { POOLS, type Pool, type Settings } from './settings.ts';
+import { MACOS_VM_LIMIT, POOLS, type Pool, type Settings } from './settings.ts';
 import type { Network, Tart } from './tart.ts';
 
 const KIND: Record<Pool, string> = { linux: 'Linux', macos: 'macOS' };
@@ -212,8 +212,8 @@ export interface Snapshot {
   today: Today;
   repos: RepoView[];
   settings: Settings;
-  /** Which kinds have an image to clone. */
-  images: Record<Pool, boolean>;
+  /** Which kinds have an image to clone, or null until minitart has looked. */
+  images: Record<Pool, boolean> | null;
   log: LogLine[];
   /** GitHub's own reason for the last failed poll, if the last poll failed. */
   githubError: string | null;
@@ -333,6 +333,11 @@ export interface ManagerDeps {
    * send cut short by a stop says nothing of whether sending works (D32).
    */
   runnerDelivered?: (pool: Pool, ok: boolean) => void;
+  /**
+   * The VM an image is being built in, or waits to be: a macOS one has one of the two macOS
+   * lets a Mac run, and while it `starts` it has taken none of its memory yet (D38).
+   */
+  building?: () => { pool: Pool; starts: boolean; waits: boolean } | null;
   /** The version of minitart running, for the events kept (D30). */
   version?: string;
   /**
@@ -428,6 +433,7 @@ export class Manager {
   #reposAt = 0;
   #images: Record<Pool, boolean> = { linux: false, macos: false };
   #imagesAt = 0;
+  #imagesFound = false;
   #githubError: string | null = null;
   #backoffUntil = 0;
   #tickFailed = false;
@@ -682,8 +688,15 @@ export class Manager {
   /** One round: read the queue, start VMs for it, stop the VMs nothing needs. */
   async tick(): Promise<void> {
     const github = this.#deps.github();
-    if (!github || this.#stopping) return;
+    if (this.#stopping) return;
     const now = this.#now();
+    if (!github) {
+      // The page shows the images before there is an App.
+      const before = this.#imagesAt;
+      await this.#refreshImages(now);
+      if (this.#imagesAt !== before) this.#changed();
+      return;
+    }
     if (now < this.#backoffUntil) {
       // Nothing is being decided, so nothing is being held back for memory either.
       this.#short = null;
@@ -800,6 +813,10 @@ export class Manager {
           this.#short = memory.pressure
             ? 'macOS says this Mac is short of memory'
             : `This Mac has ${gb(Math.max(0, leftMb))} GB of memory to spare and a ${KIND[launch.pool]} VM needs ${gb(needMb)} GB`;
+          const update = this.#deps.building?.()?.pool;
+          if (!memory.pressure && update && leftMb + this.#updateAsideMb() >= needMb) {
+            this.#short = `The memory to spare is for the update of the ${KIND[update]} image`;
+          }
           this.#shortFor = memory.pressure ? null : launch.pool;
           break;
         }
@@ -838,6 +855,14 @@ export class Manager {
   /** The kinds that jobs wait for a VM of. */
   queuedPools(): Set<Pool> {
     return new Set(this.#waiting([...this.#jobs.values()].flat()).map((job) => job.pool));
+  }
+
+  /** The jobs that wait for a label no minitart runner has, and nobody runs (schedule.ts). */
+  strangers(): { label: string; name: string; repo: string }[] {
+    return [...this.#jobs.values()].flat().flatMap((job) => {
+      const label = job.status === 'queued' ? strangeLabel(job.labels) : null;
+      return label === null ? [] : [{ label, name: job.name, repo: job.repo }];
+    });
   }
 
   snapshot(): Snapshot {
@@ -908,7 +933,11 @@ export class Manager {
           else job.note = this.#short;
         } else if (limits[job.pool] > 0) {
           const kind = job.pool === 'macos' ? 'macOS' : 'Linux';
-          job.note = `Every ${kind} slot is in use (${count[job.pool]} of ${limits[job.pool]})`;
+          // One of them is the image's, while it is updated.
+          const taken = limits[job.pool] < this.#settings[job.pool].max;
+          job.note = taken
+            ? `The other ${kind} slot is updating the image`
+            : `Every ${kind} slot is in use (${count[job.pool]} of ${limits[job.pool]})`;
         }
       }
     }
@@ -926,7 +955,7 @@ export class Manager {
         error: this.#repoErrors.get(repo.fullName) ?? null,
       })),
       settings: this.#settings,
-      images: { ...this.#images },
+      images: this.#imagesFound ? { ...this.#images } : null,
       log: [...this.#log],
       githubError: this.#githubError,
       poll: this.#poll,
@@ -987,6 +1016,18 @@ export class Manager {
    * as its job uses it, so one that has no job yet has taken almost none of it.
    */
   #setAsideMb(): number {
+    return this.#jobsAsideMb() + this.#updateAsideMb();
+  }
+
+  /** The memory of an image's update that is about to start its VM: not while that waits for a slot. */
+  #updateAsideMb(): number {
+    const building = this.#deps.building?.() ?? null;
+    if (!building?.starts) return 0;
+    if (building.waits && building.pool === 'macos' && this.#macosFull()) return 0;
+    return this.#settings[building.pool].memoryMb;
+  }
+
+  #jobsAsideMb(): number {
     let mb = 0;
     for (const vm of this.#vms.values()) {
       if (vm.status === 'cloning' || vm.status === 'booting' || vm.status === 'waiting') {
@@ -1049,7 +1090,12 @@ export class Manager {
 
   /** Says something in the activity list that the manager itself did not find out. */
   warn(text: string): void {
-    this.#say('warn', text);
+    this.say('warn', text);
+  }
+
+  /** Adds a line to the activity. */
+  say(level: LogLine['level'], text: string): void {
+    this.#say(level, text);
     this.#changed();
   }
 
@@ -1132,7 +1178,28 @@ export class Manager {
     const now = this.#now();
     const limit = (pool: Pool) =>
       this.#images[pool] && now >= this.#startAfter[pool] ? this.#settings[pool].max : 0;
-    return { linux: limit('linux'), macos: limit('macos') };
+    const macos = limit('macos');
+    return {
+      linux: limit('linux'),
+      macos:
+        this.#deps.building?.()?.pool === 'macos' ? Math.min(macos, MACOS_VM_LIMIT - 1) : macos,
+    };
+  }
+
+  /** Whether every macOS VM that macOS lets one Mac run is there. */
+  #macosFull(): boolean {
+    return this.#slots().filter((slot) => slot.pool === 'macos').length >= MACOS_VM_LIMIT;
+  }
+
+  /** Whether the VM an image is built in fits beside the jobs' now, as a job's would (D22). */
+  fits(pool: Pool): boolean {
+    if (this.#stopping || this.#unlisted || this.#blocked() !== null) return false;
+    if (pool === 'macos' && this.#macosFull()) return false;
+    const memory = this.#deps.memory?.() ?? null;
+    if (memory === null) return true;
+    return (
+      !memory.pressure && memory.availableMb - this.#jobsAsideMb() >= this.#settings[pool].memoryMb
+    );
   }
 
   #waiting(jobs: readonly Job[]): Waiting[] {
@@ -1173,6 +1240,7 @@ export class Manager {
         this.#images[pool] = await this.#deps.tart.has(this.#settings[pool].image);
       }
       this.#imagesAt = now;
+      this.#imagesFound = true;
     } catch (error) {
       this.#say('warn', `Could not look for the images: ${message(error)}`);
     }
@@ -1664,6 +1732,11 @@ export class Manager {
     this.#log.push(line);
     if (this.#log.length > LOG_LIMIT) this.#log.splice(0, this.#log.length - LOG_LIMIT);
     this.#deps.log?.(line);
+  }
+
+  /** Tells the pages that something they show, and this does not know, has changed. */
+  touch(): void {
+    this.#changed();
   }
 
   #changed(): void {

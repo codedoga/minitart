@@ -201,3 +201,39 @@ test(
     }
   },
 );
+
+test('a rebuild starts from the image the last one did, and an unreadable record says so', async (t) => {
+  const mac = emptyMac(t);
+  const build = async (...flags: string[]) => {
+    const run = mac.run('image', 'build', 'macos', ...flags);
+    await run.ended;
+    return run.output();
+  };
+  const xcode = 'ghcr.io/octo/macos-xcode:27.2';
+  const record = join(mac.home, 'images.json');
+  mkdirSync(mac.home);
+  writeFileSync(
+    record,
+    JSON.stringify({ macos: { runner: '2.338.2', name: 'minitart-base-macos', from: xcode } }),
+  );
+  assert.ok((await build()).includes(`Starting from ${xcode}\n`));
+  assert.ok((await build('--from', 'my-macos')).includes('Starting from my-macos\n'));
+
+  writeFileSync(record, '{ no');
+  assert.match(await build(), /images\.json cannot be read.*--from/);
+  assert.match(await build('--from=--x'), /--from takes the name of an image/);
+  assert.equal(mac.calls().includes('clone'), false);
+});
+
+test('an image minitart did not build is not replaced by one that it does', async (t) => {
+  const mac = emptyMac(t);
+  mkdirSync(mac.home);
+  writeFileSync(join(mac.home, 'settings.json'), JSON.stringify({ linux: { image: 'my-linux' } }));
+  const vm = join(mac.home, '..', '.tart', 'vms', 'my-linux');
+  mkdirSync(vm, { recursive: true });
+  writeFileSync(join(vm, 'config.json'), '{}');
+  const run = mac.run('image', 'build', 'linux');
+  await run.ended;
+  assert.match(run.output(), /did not build my-linux.*--from my-linux/);
+  assert.doesNotMatch(mac.calls(), /delete|rename|clone/);
+});

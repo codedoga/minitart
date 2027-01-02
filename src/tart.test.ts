@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -51,4 +51,34 @@ test('booting a VM says which signal ended it, and none when it ended by itself'
   assert.equal(await tart.boot('exit 0', 'softnet', said), null);
   assert.equal(await tart.boot('exit 1', 'softnet', said), null);
   assert.equal(await new TartCli(join(dir, 'none')).boot('vm', 'softnet', said), null);
+});
+
+test('the version of an image on this Mac is its digest, and none is null', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'minitart-tart-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bin = join(dir, 'tart');
+  const digest = `sha256:${'a'.repeat(64)}`;
+  writeFileSync(
+    bin,
+    `#!/bin/sh\ncase "$2" in *:latest) echo "ghcr.io/octo/image@${digest}" ;; my-macos | *@sha256:*) echo "$2" ;; *) exit 2 ;; esac\n`,
+    { mode: 0o755 },
+  );
+  const tart = new TartCli(bin);
+  assert.equal(await tart.digest('ghcr.io/octo/image:latest'), digest);
+  // Where Tart keeps the tag: a link, as old as its last move.
+  const tags = join(dir, 'home', 'cache', 'OCIs', 'ghcr.io', 'octo', 'image');
+  mkdirSync(tags, { recursive: true });
+  symlinkSync(join(tags, digest), join(tags, 'latest'));
+  const before = process.env['TART_HOME'];
+  process.env['TART_HOME'] = join(dir, 'home');
+  t.after(() => {
+    if (before === undefined) delete process.env['TART_HOME'];
+    else process.env['TART_HOME'] = before;
+  });
+  assert.equal(await tart.digest('ghcr.io/octo/image:latest', Date.now() + 60_000), digest);
+  assert.equal(await tart.digest('ghcr.io/octo/image:latest', Date.now() - 60_000), null);
+  assert.equal(await tart.digest('my-macos'), null, "one of the owner's own has no version");
+  assert.equal(await tart.digest('ghcr.io/octo/image:27.2'), null);
+  // Tart says a version's own name back without looking for it.
+  assert.equal(await tart.digest(`ghcr.io/octo/image@${digest}`), null);
 });

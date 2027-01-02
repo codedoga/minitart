@@ -109,7 +109,7 @@ and on GitHub choose "Only select repositories" and pick yours. Back in the dash
 ### 3. For macOS jobs
 
 ```bash
-minitart image build macos   # downloads tens of gigabytes the first time
+minitart image build macos   # with Xcode: downloads about 70 GB the first time
 ```
 
 To see for yourself what a job can reach, run `minitart selftest`. [docs/setup.md](docs/setup.md)
@@ -129,19 +129,23 @@ automatic login is on, and that needs FileVault off. Which you prefer is yours t
 ### What a job starts with
 
 The Linux image is Ubuntu with a 50 GB disk, Docker, `build-essential` (gcc, g++, make), `git`, `curl`, `jq`,
-Python with `pip`, and `gh`. The macOS image is Cirrus Labs' base image, which has no Xcode.
-For iOS and macOS builds, start from one that does:
+Python with `pip`, and `gh`. The macOS image is Cirrus Labs' macOS 26 with Xcode and its iOS
+simulator, Homebrew, fastlane, Node, Ruby and `gh`. For macOS jobs without Xcode, their base
+image is less than half the download:
 
 ```bash
-minitart image build macos --from ghcr.io/cirruslabs/macos-tahoe-xcode:latest
+minitart image build macos --from ghcr.io/cirruslabs/macos-tahoe-base:latest
 ```
 
 That is far less than GitHub's hosted images, on purpose: an image has what GitHub's has and
 no setup action provides ([D11](docs/decisions/D11-images-are-built-on-the-mac.md)). A job
 that calls `node`, `go` or `cargo` on Linux installs it first, with `actions/setup-node` and
-the like. `minitart image build` prints what the image has, and the dashboard's Settings show
-it under each kind. Moving a repo from GitHub's runners:
+the like. Moving a repo from GitHub's runners:
 [docs/moving-from-github.md](docs/moving-from-github.md).
+
+The dashboard's **Settings** open with your images: what each has, and whether there is a newer
+version. To update one, press **Update now** there, or run `minitart image build macos`. It starts
+from the image you chose before, in its newest version.
 
 GitHub stops accepting old runner versions a few weeks after a new one is out. minitart keeps
 the newest runner on the Mac and sends it into VMs whose image is older

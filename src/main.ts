@@ -7,26 +7,21 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { spawnSync } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
-import {
-  DEMO_APP,
-  DEMO_IMAGE,
-  DEMO_TOOLS,
-  demoGitHubUsage,
-  demoSettings,
-  demoWorld,
-} from './demo.ts';
+import { DEMO_APP, DEMO_IMAGE, demoGitHubUsage, demoSettings, demoWorld } from './demo.ts';
 import {
   allPass,
   applyFixes,
   blockedBy,
   firewallMissing,
   fixable,
+  labelChecks,
   runChecks,
   START,
   withQueue,
   type Check,
 } from './doctor.ts';
 import {
+  buildRuns,
   askYesNo,
   claim,
   findRunning,
@@ -45,13 +40,17 @@ import { SITE } from './site.ts';
 import { flag, parseOptions, usage } from './cli.ts';
 import {
   buildImage,
+  removeLeftBuild,
   latestRunner,
   neverBuilt,
-  recordedTools,
-  UPSTREAM,
+  recordedImage,
+  startingImage,
+  type BuildOptions,
   type BuiltImage,
-  type ImageTools,
+  type ImageRecord,
 } from './image.ts';
+import { ImageUpdates } from './image-updates.ts';
+import { published } from './registry.ts';
 import { brewInstalled, Replaced, underBrewService, type Installed } from './replaced.ts';
 import { RunnerStore, runnersRun, sendRunner } from './runner-store.ts';
 import {
@@ -79,6 +78,8 @@ import {
   reached,
   selftest,
 } from './selftest.ts';
+import type { BuiltNow } from './api.ts';
+import { ImageBuilds, type BuildHooks } from './image-builds.ts';
 import { createDashboardServer } from './server.ts';
 import {
   foldersElsewhere,
@@ -88,7 +89,14 @@ import {
   ownPlist,
   uninstallService,
 } from './service.ts';
-import { defaultSettings, mergeSettings, type Pool, type Settings } from './settings.ts';
+import {
+  defaultSettings,
+  IMAGES,
+  mergeSettings,
+  POOLS,
+  type Pool,
+  type Settings,
+} from './settings.ts';
 import { readTailnet, type TailnetName } from './tailnet.ts';
 import { TartCli, type Network, type Tart } from './tart.ts';
 import {
@@ -198,8 +206,8 @@ function builtImage(home: Home, pool: Pool, name: string): ImageIdentity | null 
   return { runner: built.runner, builtAt: Number.isFinite(builtAt) ? builtAt : null };
 }
 
-/** Which tools the images the kinds' VMs are cloned from have, as `image build` found. */
-function builtTools(home: Home, names: Record<Pool, string>): Record<Pool, ImageTools> {
+/** What the images the kinds' VMs are cloned from are, as `image build` recorded them. */
+function builtRecords(home: Home, names: Record<Pool, string>): Record<Pool, ImageRecord> {
   let built: unknown = null;
   try {
     built = home.readJson('images.json');
@@ -207,7 +215,7 @@ function builtTools(home: Home, names: Record<Pool, string>): Record<Pool, Image
     // Unreadable: nothing is recorded.
   }
   const of = (pool: Pool) =>
-    recordedTools((built as Record<string, unknown> | null)?.[pool], names[pool]);
+    recordedImage((built as Record<string, unknown> | null)?.[pool], names[pool]);
   return { linux: of('linux'), macos: of('macos') };
 }
 
@@ -268,11 +276,44 @@ async function buildKind(
   home: Home,
   settings: Settings,
   pool: Pool,
-  options: { from: string; network: Network } & Pick<
-    Parameters<typeof buildImage>[0],
-    'print' | 'step'
+  /** `from`: what `--from` gave. Without it, a rebuild starts where the last build did. */
+  options: { from?: string } & Pick<
+    BuildOptions,
+    'network' | 'print' | 'step' | 'signal' | 'phase' | 'room' | 'size'
   >,
 ): Promise<void> {
+  // From a terminal or from the dashboard, one at a time: two would delete each other's VMs.
+  // A minitart that crashes leaves the lock, which tells the next one that the VM is left over.
+  const release = claim(buildLock(home, pool), buildRuns);
+  if (release === null) {
+    throw new Error(`The ${pool} image is being built already: wait until that build is done`);
+  }
+  try {
+    await buildClaimed(home, settings, pool, options);
+  } finally {
+    release();
+  }
+}
+
+const buildLock = (home: Home, pool: Pool) => home.path(`build-${pool}.lock`);
+
+async function buildClaimed(
+  home: Home,
+  settings: Settings,
+  pool: Pool,
+  options: Parameters<typeof buildKind>[3],
+): Promise<void> {
+  const name = settings[pool].image;
+  const known = builtRecords(home, { linux: settings.linux.image, macos: settings.macos.image });
+  const own = name === IMAGES[pool] || known[pool].builtAt !== null;
+  if (!own && (await new TartCli().has(name))) {
+    // The owner made it, and named it in settings.json: a build would delete it.
+    throw new Error(
+      `minitart did not build ${name}, so it does not replace it. To build from it, stop minitart, take \`image\` out of settings.json, run \`minitart image build ${pool} --from ${name}\`, and start minitart again`,
+    );
+  }
+  const from = startingImage(options.from, () => home.readJson('images.json'), pool, name);
+  (options.step ?? options.print)(`Starting from ${from}`);
   const runner = await latestRunner(pool);
   // Kept with minitart's events (D30), beside the history a running minitart writes to.
   const keep = (detail: Record<string, unknown>) => {
@@ -288,25 +329,32 @@ async function buildKind(
     await buildImage({
       tart: new TartCli(),
       pool,
-      name: settings[pool].image,
       runner,
+      published,
       ...options,
+      name,
+      from,
       record: (built) => {
-        const all = (home.readJson('images.json') ?? {}) as Record<string, BuiltImage>;
-        home.writeJson('images.json', { ...all, [pool]: built });
+        let all: unknown;
+        try {
+          all = home.readJson('images.json');
+        } catch {
+          // Unreadable: it starts again from this build.
+        }
+        home.writeJson('images.json', { ...(all as Record<string, BuiltImage>), [pool]: built });
       },
     });
   } catch (error) {
     keep({
       pool,
       runner: runner.version,
-      from: options.from,
+      from,
       ok: false,
       error: (error instanceof Error ? error.message : String(error)).slice(0, 200),
     });
     throw error;
   }
-  keep({ pool, runner: runner.version, from: options.from, ok: true });
+  keep({ pool, runner: runner.version, from, ok: true });
 }
 
 /** This Mac, for `minitart start` typed in a terminal (first-start.ts). */
@@ -348,7 +396,11 @@ function fromTerminal(port: number, portAsked: boolean): FirstStartDeps {
     elsewhere: Object.keys(foldersElsewhere()).length > 0,
     lastPort: typeof last === 'number' && Number.isInteger(last) ? last : null,
     ownPlist: own,
-    claim: () => claim(home.path('setup.lock')),
+    claim: () => {
+      const release = claim(home.path('setup.lock'));
+      if (release !== null) process.once('exit', release);
+      return release !== null;
+    },
     loaded: loadedService,
     log: (service) =>
       service === 'brew' && install.kind === 'brew'
@@ -361,7 +413,6 @@ function fromTerminal(port: number, portAsked: boolean): FirstStartDeps {
       let built = false;
       try {
         await buildKind(home, settings, 'linux', {
-          from: UPSTREAM.linux,
           network: 'softnet',
           print: (line) => progress.detail(line),
           step: (line) => progress.step(line),
@@ -430,8 +481,12 @@ interface Host {
   blocked: () => string | null;
   /** What the image a kind's VMs are cloned from was built with (images.json). */
   image: (pool: Pool, name: string) => ImageIdentity | null;
-  /** Which tools each kind's image, by name, has (images.json). */
-  tools: (names: Record<Pool, string>) => Record<Pool, ImageTools>;
+  /** What each kind's image, by name, is (images.json), and what its registry has now. */
+  built: (names: Record<Pool, string>) => Record<Pool, BuiltNow>;
+  /** Builds a kind's image from the one it was built from before (D38). */
+  buildImage: (pool: Pool, hooks: BuildHooks) => Promise<void>;
+  /** Deletes what a build left that was ended by force. */
+  tidy: () => Promise<void>;
   /** What macOS had to spare when last read. */
   memory: () => Memory | null;
   /** Reads what macOS has to spare again. */
@@ -533,6 +588,7 @@ function thisMac(options: {
 
   const install = installKind(fileURLToPath(import.meta.url));
   let health: Check[] = [];
+  const updates = new ImageUpdates(tart, published);
   let checking = false;
   let latestVersion: string | null = null;
   let newestAt = 0;
@@ -563,6 +619,11 @@ function thisMac(options: {
         newestAt = Date.now();
       }
       if (Date.now() - storedAt > 60 * 60_000) keepNewestRunner();
+      const { linux, macos } = running.settings();
+      // On its own: a registry slow to answer must not hold the checks up.
+      void updates
+        .check(Object.values(builtRecords(home, { linux: linux.image, macos: macos.image })))
+        .catch((error: unknown) => console.error(error));
       const have = runnersRun(builtRunners(home), store, delivered);
       // Kept as they were until the manager knows a repo to ask GitHub with; it checks again
       // right after its first poll.
@@ -639,7 +700,36 @@ function thisMac(options: {
       : {}),
     blocked: () => blockedBy(health, network),
     image: (pool, name) => builtImage(home, pool, name),
-    tools: (names) => builtTools(home, names),
+    built: (names) => {
+      const { linux, macos } = builtRecords(home, names);
+      return {
+        linux: { ...linux, latest: updates.latest(linux) },
+        macos: { ...macos, latest: updates.latest(macos) },
+      };
+    },
+    buildImage: async (pool, hooks) => {
+      const size = () => {
+        const { cpu, memoryMb } = running.settings()[pool];
+        return { cpu, memoryMb };
+      };
+      await buildKind(home, running.settings(), pool, { ...hooks, network, size });
+      check().catch((error: unknown) => console.error(error));
+    },
+    tidy: async () => {
+      const vms = await tart.list();
+      for (const pool of POOLS) {
+        // A build by an older minitart, in a terminal, holds no lock: its VM is left to it.
+        const going = vms.some((vm) => vm.running && vm.name === `minitart-build-${pool}`);
+        if (going && !existsSync(buildLock(home, pool))) continue;
+        // This process has not begun a build: a lock with its number is an earlier one's.
+        const release = claim(
+          buildLock(home, pool),
+          (pid) => pid !== process.pid && buildRuns(pid),
+        );
+        if (release === null) continue;
+        await removeLeftBuild(tart, pool, running.settings()[pool].image).finally(release);
+      }
+    },
     memory: () => memory,
     readMemory: readMemoryNow,
     charts: liveResources({
@@ -690,7 +780,9 @@ function demoMac(running: Started): Host {
   return {
     tart: demo.tart,
     image: () => DEMO_IMAGE,
-    tools: () => DEMO_TOOLS,
+    built: demo.images.built,
+    buildImage: demo.images.build,
+    tidy: async () => {},
     app: () => DEMO_APP,
     githubUsage: demoGitHubUsage,
     github: () => demo.github,
@@ -752,8 +844,14 @@ async function start(flags: { port: number; network: Network; demo: boolean }): 
       console.error(error);
     }
   };
+  const builds: ImageBuilds = new ImageBuilds({
+    build: host.buildImage,
+    manager: () => manager,
+    blocked: host.blocked,
+  });
   const manager = new Manager({
     blocked: host.blocked,
+    building: () => builds.vm,
     ...(host.runners ? { runners: host.runners } : {}),
     ...(host.runnerRefused ? { runnerRefused: host.runnerRefused } : {}),
     ...(host.sendRunner ? { sendRunner: host.sendRunner } : {}),
@@ -794,6 +892,7 @@ async function start(flags: { port: number; network: Network; demo: boolean }): 
         installed: host.installed,
         manager,
         lastStop,
+        building: () => builds.busy,
         restart: (version) => {
           console.log(`minitart: ${version} is installed, so this one, ${VERSION}, ends for it`);
           shutdown(undefined, version);
@@ -846,15 +945,24 @@ async function start(flags: { port: number; network: Network; demo: boolean }): 
     pruneHistory();
   }, 60_000);
 
+  // Before the page can ask for a build.
+  await host.tidy().catch((error: unknown) => {
+    manager.warn(`Could not delete what a build left: ${(error as Error).message}`);
+  });
+
   const server = createDashboardServer({
     manager,
     github: host.github,
     app: host.app,
     saveApp: host.saveApp,
-    health: () => replaced?.health(host.health()) ?? host.health(),
+    health: () => {
+      const checks = host.health();
+      return [...labelChecks(manager.strangers()), ...(replaced?.health(checks) ?? checks)];
+    },
     restartsAs: () => replaced?.restartsAs ?? null,
     githubUsage: host.githubUsage,
-    imageTools: host.tools,
+    built: host.built,
+    builds,
     resources: () => charts.view(),
     history,
     vmLogFile: host.vmLogFile,
@@ -902,7 +1010,9 @@ async function start(flags: { port: number; network: Network; demo: boolean }): 
     host.stop();
     server.close();
     server.closeAllConnections();
-    void manager.stop(signal, replacedBy).then(() => process.exit(0));
+    // A build's VM is stopped and deleted too. A service is ended by force if it takes long.
+    const built = Promise.race([builds.end(), new Promise((r) => setTimeout(r, 15_000))]);
+    void Promise.all([manager.stop(signal, replacedBy), built]).then(() => process.exit(0));
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
@@ -1099,8 +1209,11 @@ async function main(): Promise<number> {
         `minitart: the firewall rule is not installed, so the VM that builds the image can reach what this Mac serves to every network. \`${missing}\` installs it.`,
       );
     }
-    const from = typeof values.from === 'string' ? values.from : UPSTREAM[pool];
-    await buildKind(home, settings, pool, { from, network, print: (line) => console.log(line) });
+    await buildKind(home, settings, pool, {
+      ...(typeof values.from === 'string' ? { from: values.from } : {}),
+      network,
+      print: (line) => console.log(line),
+    });
     return 0;
   }
 
