@@ -178,12 +178,20 @@ export class FakeTart implements Tart {
   readonly sent: [name: string, bytes: number][] = [];
   /** While set, a piece of bytes sent into a guest fails. */
   sendFails = false;
+  /** Called during a download, which ends once it settles. */
+  onPull: ((onLine: (line: string) => void) => void | Promise<void>) | null = null;
+  /** Every image asked of the registry. */
+  readonly pulled: string[] = [];
+  /** The version of each registry image on the Mac, by name. */
+  readonly digests = new Map<string, string>();
+  /** When each of them came to the Mac, for those that say. */
+  readonly pulledAt = new Map<string, number>();
   /** Errors the next calls of a command throw, one per call. */
   readonly #failures = new Map<string, Error[]>();
 
   /** Makes the next `times` calls of `command` throw `error`, then behave again. */
   failNext(
-    command: 'list' | 'clone' | 'configure' | 'stop' | 'remove',
+    command: 'list' | 'pull' | 'clone' | 'configure' | 'stop' | 'remove',
     error: Error,
     times = 1,
   ): void {
@@ -238,12 +246,25 @@ export class FakeTart implements Tart {
     return this.vms.has(name);
   }
 
+  async digest(source: string, before = Number.POSITIVE_INFINITY): Promise<string | null> {
+    if ((this.pulledAt.get(source) ?? 0) >= before) return null;
+    return this.digests.get(source) ?? null;
+  }
+
   async resize(name: string, diskGb: number): Promise<void> {
     this.#vm(name);
     this.resized.push([name, diskGb]);
   }
 
-  async pull(source: string): Promise<void> {
+  async pull(
+    source: string,
+    onLine: (line: string) => void = () => {},
+    signal?: AbortSignal,
+  ): Promise<void> {
+    this.pulled.push(source);
+    await this.onPull?.(onLine);
+    signal?.throwIfAborted();
+    this.#failIfAsked('pull');
     this.addImage(source);
   }
 

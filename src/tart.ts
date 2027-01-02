@@ -3,9 +3,10 @@
 // no clipboard, and a network that reaches the internet and nothing private (D04).
 
 import { execFile, spawn } from 'node:child_process';
-import { stat } from 'node:fs/promises';
+import { lstat, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { parseRef } from './registry.ts';
 
 /** `softnet`: internet only. `shared`: Tart's default NAT, which reaches the LAN. Unsafe. */
 export type Network = 'softnet' | 'shared';
@@ -33,10 +34,18 @@ export interface Tart {
   list(): Promise<TartVm[]>;
   /** Whether a VM or image of this name exists, without listing. */
   has(name: string): Promise<boolean>;
+  /**
+   * The version of a tag's download on this Mac, `sha256:…`, or null without one. With
+   * `before`, null too when the tag has come to stand for it since.
+   */
+  digest(source: string, before?: number): Promise<string | null>;
   /** Grows the VM's disk. The guest grows its filesystem on boot. */
   resize(name: string, diskGb: number): Promise<void>;
-  /** Downloads an image from a registry. Slow: a macOS image is tens of gigabytes. */
-  pull(source: string, onLine: (line: string) => void): Promise<void>;
+  /**
+   * Asks the registry for an image, and downloads it unless this Mac has that version. Slow:
+   * a macOS image is tens of gigabytes. Tart deletes the version the tag stood for before.
+   */
+  pull(source: string, onLine: (line: string) => void, signal?: AbortSignal): Promise<void>;
   clone(source: string, name: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   configure(name: string, size: { cpu: number; memoryMb: number }): Promise<void>;
@@ -137,12 +146,31 @@ export class TartCli implements Tart {
     }
   }
 
+  async digest(source: string, before?: number): Promise<string | null> {
+    // `tart fqn` reads one link, where `tart list` opens every image there is.
+    const full = (await this.#run(['fqn', source]).catch(() => '')).trim();
+    // A name that is one version already is said back, on this Mac or not.
+    if (full === source) return null;
+    const digest = /@(sha256:[0-9a-f]{64})$/.exec(full)?.[1] ?? null;
+    if (digest === null || before === undefined) return digest;
+    // Tart keeps a tag as a link to its version, and makes the link again when it moves.
+    const image = parseRef(source);
+    if (image === null) return null;
+    const home = process.env['TART_HOME'] ?? join(homedir(), '.tart');
+    const link = join(home, 'cache', 'OCIs', image.host, image.repository, image.tag);
+    const made = await lstat(link).catch(() => null);
+    return made !== null && made.mtimeMs < before ? digest : null;
+  }
+
   async resize(name: string, diskGb: number): Promise<void> {
     await this.#run(['set', name, '--disk-size', String(diskGb)]);
   }
 
-  pull(source: string, onLine: (line: string) => void): Promise<void> {
-    const child = spawn(this.#bin, ['pull', source], { stdio: ['ignore', 'pipe', 'pipe'] });
+  pull(source: string, onLine: (line: string) => void, signal?: AbortSignal): Promise<void> {
+    const child = spawn(this.#bin, ['pull', source], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      ...(signal === undefined ? {} : { signal }),
+    });
     const lines = streams(onLine);
     child.stdout.setEncoding('utf8').on('data', lines.out.push);
     child.stderr.setEncoding('utf8').on('data', lines.err.push);

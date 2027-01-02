@@ -10,7 +10,9 @@ logged in to GitHub, or a choice that is the owner's.
 
 - An Apple silicon Mac on macOS 26 or newer, that stays on.
 - Homebrew, which brings Node. From a checkout instead, Node 24 or newer (`node --version`).
-- About 30 GB of free disk for Linux jobs, and 60 GB more for macOS jobs.
+- About 30 GB of free disk for Linux jobs. For macOS jobs, 100 GB more, or 60 GB
+  without Xcode.
+  Updating an image takes as much again until it finishes.
 
 ## 1. Install and start (**Owner**, password)
 
@@ -67,13 +69,19 @@ list. It goes to the App's page on GitHub.
 ## 3. Build the macOS image, for macOS jobs
 
 ```bash
-minitart image build macos     # downloads tens of gigabytes the first time
+minitart image build macos     # downloads about 70 GB the first time
 ```
 
-For jobs that need Xcode, start from an image that has it:
+It has macOS 26 and the newest Xcode that Cirrus Labs has put on it. To stay on one Xcode, name its version:
 
 ```bash
-minitart image build macos --from ghcr.io/cirruslabs/macos-tahoe-xcode:latest
+minitart image build macos --from ghcr.io/cirruslabs/macos-tahoe-xcode:27.2
+```
+
+If no job needs Xcode, start from the base image, a download of about 30 GB:
+
+```bash
+minitart image build macos --from ghcr.io/cirruslabs/macos-tahoe-base:latest
 ```
 
 If you need only one kind of job, set the other to 0 VMs in the dashboard's **Settings**.
@@ -262,10 +270,30 @@ keeps it.
   newer one is out, and at once after a critical release. An image's runner never updates
   itself, so minitart keeps the newest release on the Mac and sends it into each VM whose
   image is older; nothing to do ([D32](decisions/D32-the-newest-runner-is-sent-in.md)).
-  Rebuild an image (`minitart image build`) for the OS's patches and new tools, and the VMs stop needing
-  the runner sent in. Only if minitart cannot get the newest runner for long do `doctor` and
+  Rebuild an image for the OS's patches and new tools, and the VMs stop needing the runner
+  sent in. Only if minitart cannot get the newest runner for long do `doctor` and
   Health say the date GitHub set, as a note until a week before it and as a `FIX` from then
   on; a rebuild fixes it ([D31](decisions/D31-the-runner-has-a-date.md)).
+- **Updating an image.** The dashboard's **Settings** say when there is a newer version of an
+  image yours was built from. Open it there and press **Update now**, or run
+  `minitart image build linux`, or `macos`. It starts from the image you chose last time, and
+  downloads it again only when there is a newer version. Jobs run on the image you have until the
+  new one has started a runner. One macOS job runs at a time while the page updates a macOS image.
+  A build from a terminal needs one of the two macOS VMs free. To change what it starts from,
+  give another image with `--from`
+  ([D38](decisions/D38-an-image-is-updated-from-the-dashboard.md)).
+- **An image of your own.** `--from` also takes the name of a VM on this Mac, so you can add
+  what your jobs need by hand:
+
+  ```bash
+  tart clone ghcr.io/cirruslabs/macos-tahoe-xcode:latest my-macos
+  tart run my-macos     # install what you need, then shut the VM down
+  minitart image build macos --from my-macos
+  ```
+
+  The VM needs what Cirrus Labs' images have: Tart's guest agent, and `sudo` without a
+  password. minitart never changes `my-macos`, so a rebuild has the versions you left in it.
+
 - **Upgrading.** `minitart upgrade`. It lets running jobs finish and starts no new ones,
   upgrades minitart, Tart and Softnet together (and the menu bar app, if you have it), asks
   for the Mac's password once to give the new Softnet its permission back (`doctor --fix`),
