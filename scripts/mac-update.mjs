@@ -103,7 +103,7 @@ export async function update({
   // `upgrade` runs `doctor --fix`, whose root fixes are the owner's: its `sudo` is one that refuses.
   const path = `${UNATTENDED}${delimiter}${env.PATH}`;
   if (await run(process.execPath, [main, 'upgrade'], { ...env, PATH: path })) {
-    if (await patiently(async () => (await running.vms()) !== null)) {
+    if (await patiently(async () => (await running.busy()) !== null)) {
       print('Upgraded, and the dashboard answers.');
       return 0;
     }
